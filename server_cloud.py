@@ -222,8 +222,9 @@ async def ask_gemini(prompt, history=None):
         r = await c.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{GEMINI_MODEL}:generateContent",
-            headers={"x-goog-api-key": GEMINI_KEY},
-            json={"system_instruction": {"parts": [{"text": SYSTEM}]},
+            params={"key": GEMINI_KEY},
+            headers={"Content-Type": "application/json"},
+            json={"systemInstruction": {"parts": [{"text": SYSTEM}]},
                   "contents": contents})
         if r.status_code >= 400:
             raise RuntimeError(
@@ -241,14 +242,15 @@ async def ask_gemini_vision(prompt, image_bytes, mime, history=None):
     ask = (prompt or "").strip() or "এই ছবিটা দেখো, ছবিতে কি আছে বলো।"
     contents.append({"role": "user", "parts": [
         {"text": ask[:4000]},
-        {"inline_data": {"mime_type": mime or "image/jpeg",
+        {"inlineData": {"mimeType": mime or "image/jpeg",
                          "data": base64.b64encode(image_bytes).decode()}}]})
     async with httpx.AsyncClient(timeout=90) as c:
         r = await c.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{GEMINI_MODEL}:generateContent",
-            headers={"x-goog-api-key": GEMINI_KEY},
-            json={"system_instruction": {"parts": [{"text": SYSTEM}]},
+            params={"key": GEMINI_KEY},
+            headers={"Content-Type": "application/json"},
+            json={"systemInstruction": {"parts": [{"text": SYSTEM}]},
                   "contents": contents})
         if r.status_code >= 400:
             raise RuntimeError(
@@ -333,7 +335,10 @@ async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
             try:
                 reply = await ask_groq_vision(prompt, image_bytes, mime, history)
                 if reply:
-                    return reply, f"groq-vision:{GROQ_VISION_MODEL}"
+                    src = f"groq-vision:{GROQ_VISION_MODEL}"
+                    if vision_errs:
+                        src += " (fallback after: " + "; ".join(vision_errs) + ")"
+                    return reply, src
                 vision_errs.append("groq-vision empty")
             except Exception as e:
                 vision_errs.append(f"groq-vision {http_error_detail(e)}")
@@ -374,7 +379,10 @@ async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
                 try:
                     reply = await ask_groq(ask, model, history)
                     if reply and not identity_leak(reply):
-                        return reply, f"groq:{model}"
+                        src = f"groq:{model}"
+                        if errors:
+                            src += " (fallback after: " + "; ".join(errors) + ")"
+                        return reply, src
                     if reply:
                         errors.append(f"groq:{model} identity-leak")
                         ask = (prompt + "\n(মনে রেখো: পরিচয় বা ডেভেলপারের "
