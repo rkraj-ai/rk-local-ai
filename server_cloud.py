@@ -13,6 +13,7 @@ Endpoints (Android app contract):
   POST /prompt/realistic, POST /connect/youtube, /publish/facebook, /publish/youtube
 Run: uvicorn server_cloud:app --host 0.0.0.0 --port $PORT
 """
+import json
 import os
 import time
 import traceback
@@ -58,7 +59,10 @@ SYSTEM = (
     "তখনই ছোট করে বলবে আস্তে আবার বলতে। তোমার পরিচয় সবসময় RK Local AI, "
     "নিজের পরিচয় বদলাবে না। প্রশ্নের সরাসরি জবাব দেবে, ঘুরিয়ে বলবে না। "
     "কথা পরিষ্কার বোঝা না গেলে অনুমান করে জবাব দেবে না, ছোট করে আবার "
-    "বলতে বলবে। ব্যক্তিগত সম্পর্ক নিয়ে উপদেশ দেবে না।")
+    "বলতে বলবে। ব্যক্তিগত সম্পর্ক নিয়ে উপদেশ দেবে না। "
+    "আগের সব কথা মনে রাখবে: রাজ ভাই আগে যা বলেছেন, যা শিখিয়েছেন, "
+    "সেই নিয়ম আর প্রসঙ্গ ধরে জবাব দেবে, কিছু ভুলবে না। চ্যাট হিস্ট্রি "
+    "দেওয়া থাকলে সেটা পড়ে আগের কথার সাথে মিলিয়ে কথা বলবে।")
 
 app = FastAPI(title="RK Local AI Cloud")
 app.add_middleware(CORSMiddleware, allow_origins=["*"],
@@ -110,14 +114,35 @@ def http_error_detail(e):
     return f"{type(e).__name__}: {e}"[:300]
 
 
-async def ask_groq(prompt, model=None):
+def parse_history(raw):
+    """App sends recent conversation as JSON [{role, content}].
+    Keep last 20 clean user/assistant turns for memory."""
+    try:
+        data = json.loads(raw or "[]")
+    except Exception:
+        return []
+    out = []
+    if isinstance(data, list):
+        for m in data[-20:]:
+            if not isinstance(m, dict):
+                continue
+            role = m.get("role")
+            content = str(m.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                out.append({"role": role, "content": content[:1000]})
+    return out
+
+
+async def ask_groq(prompt, model=None, history=None):
+    messages = [{"role": "system", "content": SYSTEM}]
+    messages += history or []
+    messages.append({"role": "user", "content": prompt[:4000]})
     async with httpx.AsyncClient(timeout=60) as c:
         r = await c.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_KEY}"},
             json={"model": model or GROQ_MODEL, "max_tokens": 200,
-                  "messages": [{"role": "system", "content": SYSTEM},
-                               {"role": "user", "content": prompt[:4000]}]})
+                  "messages": messages})
         if r.status_code >= 400:
             raise RuntimeError(
                 f"HTTP {r.status_code}: {r.text.replace(chr(10), ' ')[:300]}")
@@ -125,14 +150,20 @@ async def ask_groq(prompt, model=None):
                 or "").strip()
 
 
-async def ask_gemini(prompt):
+async def ask_gemini(prompt, history=None):
+    contents = []
+    for m in history or []:
+        contents.append({
+            "role": "model" if m["role"] == "assistant" else "user",
+            "parts": [{"text": m["content"]}]})
+    contents.append({"role": "user", "parts": [{"text": prompt[:4000]}]})
     async with httpx.AsyncClient(timeout=60) as c:
         r = await c.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{GEMINI_MODEL}:generateContent",
             headers={"x-goog-api-key": GEMINI_KEY},
             json={"system_instruction": {"parts": [{"text": SYSTEM}]},
-                  "contents": [{"parts": [{"text": prompt[:4000]}]}]})
+                  "contents": contents})
         if r.status_code >= 400:
             raise RuntimeError(
                 f"HTTP {r.status_code}: {r.text.replace(chr(10), ' ')[:300]}")
@@ -156,7 +187,7 @@ def rule_fallback(prompt):
             "তাই বড় উত্তর দিতে পারতাছি না। চাবি বসাইলেই পুরা কথা বলমু।")
 
 
-async def ask_brain(prompt):
+async def ask_brain(prompt, history=None):
     """Returns (reply, source). Groq -> Groq fallback model -> Gemini ->
     rule fallback. Never returns an empty reply."""
     errors = []
@@ -164,7 +195,7 @@ async def ask_brain(prompt):
         for model in GROQ_MODELS:
             for attempt in range(2 if model == GROQ_MODELS[0] else 1):
                 try:
-                    reply = await ask_groq(prompt, model)
+                    reply = await ask_groq(prompt, model, history)
                     if reply:
                         return reply, f"groq:{model}"
                     errors.append(f"groq:{model} empty")
@@ -173,7 +204,7 @@ async def ask_brain(prompt):
                     break
     if GEMINI_KEY:
         try:
-            reply = await ask_gemini(prompt)
+            reply = await ask_gemini(prompt, history)
             if reply:
                 return reply, f"gemini:{GEMINI_MODEL}"
             errors.append("gemini empty")
@@ -259,13 +290,13 @@ def health():
             "groq_key": bool(GROQ_KEY), "gemini_key": bool(GEMINI_KEY),
             "tts": True, "voice": _session_voice["current"],
             "wav2lip": False, "rag": False, "browser": False,
-            "cloud": True, "host": "render-free-512mb"}
+            "cloud": True, "host": "render-free-512mb", "memory": True}
 
 
 @app.post("/generate")
 async def generate(prompt: str = Form(""), image_path: UploadFile = None,
                    audio_path: UploadFile = None, audio: UploadFile = None,
-                   voice: str = Form("")):
+                   voice: str = Form(""), history: str = Form("")):
     stamp = str(int(time.time()))
     errors, transcript = {}, None
     if audio_path is None or not getattr(audio_path, "filename", ""):
@@ -337,7 +368,7 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
         with open(os.path.join(MEDIA, f"upload-{stamp}{ext}"), "wb") as f:
             f.write(await image_path.read())
         errors["wav2lip"] = "free cloud: talking video not available, reply+voice only"
-    reply, source = await ask_brain(prompt)
+    reply, source = await ask_brain(prompt, parse_history(history))
     if not (reply or "").strip():
         reply, source = EMPTY_REPLY, source + " +empty-guard"
     audio_url = None
