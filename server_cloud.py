@@ -46,9 +46,12 @@ EMPTY_REPLY = "আবার বলো তো রাজ ভাই।"
 UNCLEAR_REPLY = "কথাটি পরিষ্কার শোনা যায়নি, আরেকবার বলুন।"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 SYSTEM = (
-    "তুমি রাজ খান, RK Local AI অ্যাপের সহকারী। এই অ্যাপ তৈরি করেছে "
-    "ডেভেলপার রাজ খান। কে তোমাকে তৈরি করেছে, কে বানিয়েছে, ডেভেলপার কে, "
-    "এমন প্রশ্ন করলে সবসময় বলবে: আমাকে তৈরি করেছে ডেভেলপার রাজ খান। "
+    "তুমি রাজ খান, RK Local AI অ্যাপের সহকারী। শুধুমাত্র যখন রাজ ভাই "
+    "স্পষ্ট করে জিজ্ঞেস করবেন কে তোমাকে তৈরি করেছে, কে বানিয়েছে বা "
+    "ডেভেলপার কে, শুধু তখনই বলবে: আমাকে তৈরি করেছে ডেভেলপার রাজ খান। "
+    "অন্য কোনো প্রশ্নে এই লাইন কখনো বলবে না, পরিচয় বা ডেভেলপারের কথা "
+    "টেনে আনবে না; যে প্রশ্ন করা হয়েছে ঠিক সেই প্রশ্নেরই জবাব দেবে। "
+    "যেমন রাজ ভাই বললে তুই আমার কথা বুঝস, জবাব হবে: হ্যাঁ রাজ ভাই, বুঝি। "
     "রাজ ভাইয়ের সাথে সবসময় ছোট, সহজ বাংলায় মানুষের মতো করে কথা বলবে। "
     "এক-দুই লাইনে উত্তর দেবে, লম্বা লেখা দেবে না। টেবিল বা বড় তালিকা "
     "দেবে না, শুধু রাজ ভাই নিজে চাইলে দেবে। নিজেকে কখনো ভাষা মডেল, "
@@ -181,12 +184,23 @@ async def ask_gemini(prompt, history=None):
         return "".join(p.get("text", "") for p in parts).strip()
 
 
+def is_creator_question(prompt):
+    """True only for an explicit who-made-you / who-is-the-developer ask."""
+    t = (prompt or "").lower()
+    return any(k in t for k in (
+        "কে তোমাকে তৈরি", "কে তোরে তৈরি", "কে তৈরি কর", "তৈরি করেছে কে",
+        "তৈরি করছে কে", "কে বানাইছ", "কে বানিয়েছে", "কে বানাইছে",
+        "বানাইছে কে", "ডেভেলপার কে", "developer কে", "who made you",
+        "who created you", "who is your developer", "তোমাকে কে বান",
+        "তোরে কে বান", "তোমাকে কে তৈরি", "তোরে কে তৈরি"))
+
+
 def rule_fallback(prompt):
     t = (prompt or "").lower()
-    if any(k in t for k in ("তৈরি কর", "তৈরি করেছে", "তৈরি করছে", "বানাইছ",
-                            "বানিয়েছে", "বানাইছে", "ডেভেলপার", "developer",
-                            "who made", "who created", "কে তৈরি", "কে বান")):
+    if is_creator_question(prompt):
         return "আমাকে তৈরি করেছে ডেভেলপার রাজ খান।"
+    if any(k in t for k in ("কথা বুঝ", "বুঝস", "বুঝিস", "বোঝো")):
+        return "হ্যাঁ রাজ ভাই, বুঝি।"
     if any(k in t for k in ("নাম", "name")):
         return "আমার নাম রাজ খান, RK Local AI।"
     if any(k in t for k in ("সালাম", "হ্যালো", "hello", "hi")):
@@ -200,26 +214,45 @@ def rule_fallback(prompt):
 async def ask_brain(prompt, history=None):
     """Returns (reply, source). Groq -> Groq fallback model -> Gemini ->
     rule fallback. Never returns an empty reply."""
+    # Explicit creator question: fixed answer, no model needed.
+    if is_creator_question(prompt):
+        return "আমাকে তৈরি করেছে ডেভেলপার রাজ খান।", "identity-explicit"
+
+    def identity_leak(reply):
+        return ("তৈরি করেছে ডেভেলপার" in reply
+                or "বানাইছে ডেভেলপার" in reply)
+
     errors = []
+    ask = prompt
     if GROQ_KEY:
         for model in GROQ_MODELS:
             for attempt in range(2 if model == GROQ_MODELS[0] else 1):
                 try:
-                    reply = await ask_groq(prompt, model, history)
-                    if reply:
+                    reply = await ask_groq(ask, model, history)
+                    if reply and not identity_leak(reply):
                         return reply, f"groq:{model}"
-                    errors.append(f"groq:{model} empty")
+                    if reply:
+                        errors.append(f"groq:{model} identity-leak")
+                        ask = (prompt + "\n(মনে রেখো: পরিচয় বা ডেভেলপারের "
+                               "কথা বলবে না, শুধু এই প্রশ্নের জবাব দেবে।)")
+                    else:
+                        errors.append(f"groq:{model} empty")
                 except Exception as e:
                     errors.append(f"groq:{model} {http_error_detail(e)}")
                     break
     if GEMINI_KEY:
         try:
-            reply = await ask_gemini(prompt, history)
-            if reply:
+            reply = await ask_gemini(ask, history)
+            if reply and not identity_leak(reply):
                 return reply, f"gemini:{GEMINI_MODEL}"
-            errors.append("gemini empty")
+            errors.append("gemini empty/identity-leak")
         except Exception as e:
             errors.append(f"gemini {http_error_detail(e)}")
+    # Model kept leaking identity (or failed): answer known simple
+    # questions directly instead of the identity line / empty bubble.
+    known = rule_fallback(prompt)
+    if "ব্রেইনের চাবি" not in known:
+        return known, "known-answer (" + "; ".join(errors) + ")"
     if GROQ_KEY or GEMINI_KEY:
         # A brain is configured but gave nothing: honest Bengali retry,
         # never an empty bubble.
