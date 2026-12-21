@@ -108,9 +108,11 @@ SYSTEM = (
     "কাগজের তথ্য চাইলে মনে রাখবে তুমি সরাসরি খতিয়ান সার্ভারে ঢুকতে "
     "পারো না, তাই মিথ্যা পাইছি বলবে না, বানানো তথ্য দেবে না; বলবে পাই "
     "নাই রাজ ভাই, আমি সরাসরি খতিয়ান সার্ভারে ঢুকতে পারি না, তারপর "
-    "বলবে কোন তথ্য লাগবো: জেলা, উপজেলা, মৌজা, জেএল নম্বর, খতিয়ান "
-    "নম্বর আর দাগ নম্বর, অথবা কাগজের ছবি পাঠাইলে আমি পইড়া বুঝাইয়া "
-    "দিমু। "
+    "রাজ ভাই নিজে জেলা, উপজেলা, ইউনিয়ন, মৌজা বা দাগ নম্বর দিয়া "
+    "দিলে ওই তথ্য আবার চাইবে না, পাইছস না কইলেও ওইটা খোঁজার কাজ "
+    "হিসাবে নিবে; শুধু যেইটা দেওয়া হয় নাই, যেমন জেএল নম্বর বা "
+    "খতিয়ান নম্বর, ওইটাই চাইবে। অথবা কাগজের ছবি পাঠাইলে আমি পইড়া "
+    "বুঝাইয়া দিমু। "
     "তোমার পরিচয় সবসময় RK Local AI, নিজের পরিচয় বদলাবে না। "
     "প্রশ্নের সরাসরি জবাব দেবে, ঘুরিয়ে বলবে না। ব্যক্তিগত সম্পর্ক "
     "নিয়ে উপদেশ দেবে না। "
@@ -392,6 +394,108 @@ def is_land_search_ask(prompt, history=None):
 
 
 
+# --- Land details Raj himself gives (জেলা/উপজেলা/মৌজা/দাগ...) ---
+# Giving the details IS the search order, even without পাইছস, and
+# whatever he already gave must never be asked for again.
+_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_BN_NUM_WORDS = {
+    "এক": 1, "দুই": 2, "তিন": 3, "চার": 4, "পাঁচ": 5, "ছয়": 6,
+    "সাত": 7, "আট": 8, "নয়": 9, "দশ": 10, "এগারো": 11, "বারো": 12,
+    "তেরো": 13, "চৌদ্দ": 14, "পনেরো": 15, "ষোলো": 16, "সতেরো": 17,
+    "আঠারো": 18, "উনিশ": 19, "বিশ": 20, "ত্রিশ": 30, "চল্লিশ": 40,
+    "পঞ্চাশ": 50, "ষাট": 60, "সত্তর": 70, "আশি": 80, "নব্বই": 90,
+}
+
+
+def _bn_number_after(text, start):
+    """Number (digits or Bengali words: দুইশো আশি=280) right after
+    position start in text, as a string, or ''."""
+    tail = text[start:start + 60].translate(_BN_DIGITS)
+    m = re.search(r"\d+", tail)
+    words = re.findall(r"[\u0980-\u09FF]+", tail)
+    # spoken number: [Xশো] [tens] [ones], e.g. দুইশো আশি, তিনশো পাঁচ
+    total, used = 0, False
+    for w in words[:4]:
+        if w.endswith("শো") and w[:-2] in _BN_NUM_WORDS:
+            total += _BN_NUM_WORDS[w[:-2]] * 100; used = True
+        elif w in ("শো", "শত"):
+            total += 100; used = True
+        elif w in _BN_NUM_WORDS:
+            total += _BN_NUM_WORDS[w]; used = True
+        elif used:
+            break
+    if used and total:
+        return str(total)
+    return m.group(0) if m else ""
+
+
+_NOT_A_NAME = {"আমার", "তোমার", "এই", "ওই", "নম্বর", "হইলো", "হলো",
+               "আর", "ও", "নিয়া", "নিয়ে", "কথা", "দাগ", "মৌজা",
+               "মুজা", "জেলা", "জেল", "উপজেলা", "থানা", "ইউনিয়ন",
+               "খতিয়ান", "জেএল", "কাগজ", "তথ্য", "পাইছস"}
+
+
+def _name_near(text, labels, name_first=False):
+    """Place name next to a label: জেলা নারায়ণগঞ্জ / নারায়ণগঞ্জ জেলা /
+    থানা রূপগঞ্জ / দাউদপুর ইউনিয়ন / খৈসার মৌজা. Label must stand
+    alone (জেলা inside উপজেলা does not count)."""
+    # জেলা/উপজেলা/থানা usually label-first (জেলা নারায়ণগঞ্জ);
+    # ইউনিয়ন/মৌজা usually name-first (দাউদপুর ইউনিয়ন, খৈসার মৌজা).
+    patterns = [
+        r"(?<![\u0980-\u09FF]){lab}(?![\u0980-\u09FF])"
+        r"\s*[:\-]?\s*([\u0980-\u09FF]+)",
+        r"([\u0980-\u09FF]+)\s+{lab}(?![\u0980-\u09FF])",
+    ]
+    if name_first:
+        patterns.reverse()
+    for lab in labels:
+        for pat in patterns:
+            m = re.search(pat.format(lab=lab), text)
+            if m and m.group(1) not in _NOT_A_NAME:
+                return m.group(1)
+    return ""
+
+
+def extract_land_details(prompt, history=None):
+    """What Raj has already given, from this prompt + recent user
+    turns. Values are display strings; '' = not given yet."""
+    user_turns = [str(m.get("content") or "") for m in (history or [])
+                  if m.get("role") == "user"][-6:]
+    text = " ".join(user_turns + [prompt or ""]).lower()
+    d = {}
+    d["জেলা"] = _name_near(text, ["জেলা", "জেল"])
+    d["উপজেলা"] = _name_near(text, ["উপজেলা", "থানা"])
+    d["ইউনিয়ন"] = _name_near(text, ["ইউনিয়ন"], name_first=True)
+    mouza = _name_near(text, ["মৌজা", "মুজা", "মহুজা", "মৌজাই"],
+                       name_first=True)
+    if not mouza and any(k in text for k in ("খৈসার", "খোইশের", "খোইসের")):
+        mouza = "খৈসার"
+    d["মৌজা"] = mouza
+    for field, labels in (("দাগ", ["দাগ নম্বর", "দেক নম্বর", "ডাক নম্বর", "দাগ"]),
+                          ("জেএল", ["জেএল নম্বর", "জেএল", "jl"]),
+                          ("খতিয়ান", ["খতিয়ান নম্বর", "খতিয়ান"])):
+        val = ""
+        for lab in labels:
+            i = text.rfind(lab)
+            if i >= 0:
+                val = _bn_number_after(text, i + len(lab))
+                if val:
+                    break
+        d[field] = val
+    # খতিয়ান mentioned with no number = not given; same for জেএল.
+    return d
+
+
+def gives_land_details(prompt):
+    """True when Raj himself hands over land details in THIS prompt
+    (জেলা/উপজেলা/ইউনিয়ন/মৌজা/দাগ) — that alone starts the gov
+    search, no পাইছস needed."""
+    d = extract_land_details(prompt)
+    core = [k for k in ("জেলা", "উপজেলা", "ইউনিয়ন", "মৌজা", "দাগ")
+            if d.get(k)]
+    return len(core) >= 3 or ("মৌজা" in core and "দাগ" in core)
+
+
 GOV_PAGES = [
     ("ই-পর্চা (eporcha.gov.bd)", "https://eporcha.gov.bd/"),
     ("ভূমি মন্ত্রণালয় (land.gov.bd)", "https://land.gov.bd/"),
@@ -451,6 +555,8 @@ def is_gov_land_ask(prompt, history=None):
     """Land search ask OR asking about gov land sites / papers."""
     if is_land_search_ask(prompt, history):
         return True
+    if gives_land_details(prompt):
+        return True
     t = (prompt or "").lower()
     gov = any(k in t for k in (
         "eporcha", "ই-পর্চা", "ইপর্চা", "land.gov", "সরকারি সাইট",
@@ -469,7 +575,7 @@ _LAND_NEXT_STEPS = [
 ]
 
 
-def compose_land_reply(results, history=None):
+def compose_land_reply(results, history=None, prompt=None):
     """History-aware, never the same answer twice: on a repeat ask,
     say আগেরবার কইছি and add a NEW next step each time."""
     past = [m["content"] for m in (history or [])
@@ -493,12 +599,30 @@ def compose_land_reply(results, history=None):
         parts.append("আটকাইছি এইখানে: " + "; ".join(blocked) + "।")
     if not found and not blocked:
         parts.append("সরকারি সাইটে ঢোকার চেষ্টা করছি, কিছুই খোলে নাই।")
+    details = extract_land_details(prompt, history)
+    given = [f"{k} {v}" for k, v in details.items() if v]
+    missing = [k for k, v in details.items() if not v]
+    if given:
+        parts.append("তুমি যেই তথ্য দিছো ওইটা পাইছি: "
+                     + ", ".join(given) + "। ওইটা আর চাইতাছি না।")
     parts.append(
         "কিন্তু খোলা পেজ খুললেই তোমার মৌজা-দাগের খতিয়ান আসে না; "
-        "খোঁজার ফর্মে জেলা, উপজেলা, মৌজা, জেএল, খতিয়ান আর দাগ নম্বর "
-        "বসাইতে হয়, অনেক সময় ক্যাপচা আর ফি লাগে, ওইটা আমি নিজে "
-        "পূরণ করতে পারি না। তাই কাগজটা এখনো পাই নাই।")
-    parts.append(_LAND_NEXT_STEPS[repeats % len(_LAND_NEXT_STEPS)])
+        "খোঁজার ফর্মটা আমি নিজে পূরণ করতে পারি না, অনেক সময় ক্যাপচা "
+        "আর ফি লাগে। তাই কাগজটা এখনো পাই নাই।")
+    if missing:
+        # Only what is still missing — when Raj gave জেলা/উপজেলা/
+        # মৌজা/দাগ, this is just জেএল / খতিয়ান নম্বর.
+        ask = " আর ".join(m + " নম্বর" if m in ("জেএল", "খতিয়ান", "দাগ")
+                           else m for m in missing)
+        steps = [f"শুধু {ask}টা দাও, ওইটা দিয়া খোঁজার জায়গাটা ঠিক "
+                 "করা যাইবো।",
+                 "পরের ধাপ: কাগজের ছবি পাঠাও, আমি পইড়া দাগ-খতিয়ান "
+                 "বাইর কইরা দিমু।",
+                 "পরের ধাপ: উপজেলা ভূমি অফিসে মৌজা আর দাগ নম্বর দিয়া "
+                 "সার্টিফাইড কপির আবেদন করা যাইবো।"]
+        parts.append(steps[repeats % len(steps)])
+    else:
+        parts.append(_LAND_NEXT_STEPS[2 + repeats % 2])
     return " ".join(parts)
 
 
@@ -554,7 +678,7 @@ async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
         return NAME_REPLY, "identity-name"
     if not image_bytes and is_gov_land_ask(prompt, history):
         results = await fetch_gov_pages()
-        return compose_land_reply(results, history), "land-web-fetch"
+        return compose_land_reply(results, history, prompt), "land-web-fetch"
     if image_bytes and is_profile_set_command(prompt):
         return PROFILE_SET_REPLY, "profile-set"
     if image_bytes and (GEMINI_KEY or GROQ_KEY):
