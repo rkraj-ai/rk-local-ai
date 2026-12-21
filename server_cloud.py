@@ -5,7 +5,7 @@ on 512MB). Brain + transcription via free APIs, keys from environment:
   GROQ_API_KEY    -> Groq free plan: chat (openai/gpt-oss-20b,
                      fallback openai/gpt-oss-120b) +
                      whisper-large-v3 transcription (turbo fallback), no card.
-  GEMINI_API_KEY  -> Google Gemini free tier fallback brain.
+  GEMINI_API_KEY  -> Google Gemini (gemini-2.5-flash) preferred brain + vision when set; Groq fallback.
 No key set -> honest rule/template Bengali fallback (limited, labelled).
 TTS: edge-tts human Bengali voices (light, network only).
 Endpoints (Android app contract):
@@ -52,7 +52,7 @@ CREATOR_REPLY = "আমাকে বানাইছে ডেভেলপার 
 NAME_REPLY = "আমার নাম রাজ খান।"
 EMPTY_REPLY = "আবার বলো তো রাজ ভাই।"
 UNCLEAR_REPLY = "কথাটি পরিষ্কার শোনা যায়নি, আরেকবার বলুন।"
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 SYSTEM = (
     "তোমার নাম রাজ খান, তুমি RK Local AI অ্যাপের সহকারী। শুধুমাত্র যখন "
     "রাজ ভাই স্পষ্ট করে জিজ্ঞেস করবেন ওরে বানাইছে কে, কে তোমাকে তৈরি "
@@ -231,6 +231,31 @@ async def ask_gemini(prompt, history=None):
         parts = r.json()["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts).strip()
 
+async def ask_gemini_vision(prompt, image_bytes, mime, history=None):
+    """Gemini sees the photo itself (inline base64) when key set."""
+    contents = []
+    for m in history or []:
+        contents.append({
+            "role": "model" if m["role"] == "assistant" else "user",
+            "parts": [{"text": m["content"]}]})
+    ask = (prompt or "").strip() or "এই ছবিটা দেখো, ছবিতে কি আছে বলো।"
+    contents.append({"role": "user", "parts": [
+        {"text": ask[:4000]},
+        {"inline_data": {"mime_type": mime or "image/jpeg",
+                         "data": base64.b64encode(image_bytes).decode()}}]})
+    async with httpx.AsyncClient(timeout=90) as c:
+        r = await c.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{GEMINI_MODEL}:generateContent",
+            headers={"x-goog-api-key": GEMINI_KEY},
+            json={"system_instruction": {"parts": [{"text": SYSTEM}]},
+                  "contents": contents})
+        if r.status_code >= 400:
+            raise RuntimeError(
+                f"HTTP {r.status_code}: {r.text.replace(chr(10), ' ')[:300]}")
+        parts = r.json()["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts).strip()
+
 
 def is_creator_question(prompt):
     """True only for an explicit who-made-you / who-is-the-developer
@@ -280,8 +305,8 @@ def rule_fallback(prompt):
 
 
 async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
-    """Returns (reply, source). Image -> Groq vision model sees the
-    photo. Text: Groq -> Groq fallback model -> Gemini -> rule
+    """Returns (reply, source). Image -> Gemini vision (Groq vision
+    fallback) sees the photo. Text: Gemini -> Groq -> rule
     fallback. Never returns an empty reply, never says it cannot
     see an image or cannot set a profile photo."""
     # Photo + explicit profile command: the app itself sets the
@@ -294,14 +319,25 @@ async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
         return NAME_REPLY, "identity-name"
     if image_bytes and is_profile_set_command(prompt):
         return PROFILE_SET_REPLY, "profile-set"
-    if image_bytes and GROQ_KEY:
-        try:
-            reply = await ask_groq_vision(prompt, image_bytes, mime, history)
-            if reply:
-                return reply, f"groq-vision:{GROQ_VISION_MODEL}"
-            vision_err = "empty"
-        except Exception as e:
-            vision_err = http_error_detail(e)
+    if image_bytes and (GEMINI_KEY or GROQ_KEY):
+        vision_errs = []
+        if GEMINI_KEY:
+            try:
+                reply = await ask_gemini_vision(prompt, image_bytes, mime, history)
+                if reply:
+                    return reply, f"gemini-vision:{GEMINI_MODEL}"
+                vision_errs.append("gemini-vision empty")
+            except Exception as e:
+                vision_errs.append(f"gemini-vision {http_error_detail(e)}")
+        if GROQ_KEY:
+            try:
+                reply = await ask_groq_vision(prompt, image_bytes, mime, history)
+                if reply:
+                    return reply, f"groq-vision:{GROQ_VISION_MODEL}"
+                vision_errs.append("groq-vision empty")
+            except Exception as e:
+                vision_errs.append(f"groq-vision {http_error_detail(e)}")
+        vision_err = "; ".join(vision_errs)
         # Vision model unavailable (e.g. 404 no access): honest
         # fallback through the text brain, but never claim the photo
         # cannot be seen or the work cannot be done.
@@ -324,6 +360,14 @@ async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
 
     errors = []
     ask = prompt
+    if GEMINI_KEY:
+        try:
+            reply = await ask_gemini(ask, history)
+            if reply and not identity_leak(reply):
+                return reply, f"gemini:{GEMINI_MODEL}"
+            errors.append("gemini empty/identity-leak")
+        except Exception as e:
+            errors.append(f"gemini {http_error_detail(e)}")
     if GROQ_KEY:
         for model in GROQ_MODELS:
             for attempt in range(2 if model == GROQ_MODELS[0] else 1):
@@ -340,14 +384,6 @@ async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
                 except Exception as e:
                     errors.append(f"groq:{model} {http_error_detail(e)}")
                     break
-    if GEMINI_KEY:
-        try:
-            reply = await ask_gemini(ask, history)
-            if reply and not identity_leak(reply):
-                return reply, f"gemini:{GEMINI_MODEL}"
-            errors.append("gemini empty/identity-leak")
-        except Exception as e:
-            errors.append(f"gemini {http_error_detail(e)}")
     # Model kept leaking identity (or failed): answer known simple
     # questions directly instead of the identity line / empty bubble.
     known = rule_fallback(prompt)
@@ -427,14 +463,14 @@ def dashboard():
 
 @app.get("/health")
 def health():
-    brain = ("groq" if GROQ_KEY else
-             "gemini" if GEMINI_KEY else "rule-fallback (no key)")
+    brain = ("gemini" if GEMINI_KEY else
+             "groq" if GROQ_KEY else "rule-fallback (no key)")
     return {"status": "ok", "local_ai": True, "model": brain,
             "groq_key": bool(GROQ_KEY), "gemini_key": bool(GEMINI_KEY),
             "tts": True, "voice": _session_voice["current"],
             "wav2lip": False, "rag": False, "browser": False,
             "cloud": True, "host": "render-free-512mb", "memory": True,
-            "vision": bool(GROQ_KEY), "vision_model": GROQ_VISION_MODEL}
+            "vision": bool(GEMINI_KEY or GROQ_KEY), "vision_model": (GEMINI_MODEL if GEMINI_KEY else GROQ_VISION_MODEL)}
 
 
 @app.post("/generate")
