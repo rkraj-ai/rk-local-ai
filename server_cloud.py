@@ -273,7 +273,7 @@ def is_creator_question(prompt):
                     "তোমায়", "তুই", "তুমি") for w in words)
     # who + made, aimed at the assistant (or a short bare question
     # like বানাইছে কে) — not e.g. একটা ভিডিও বানাইছে কে দেখলাম.
-    if made and who and (you or len(words) <= 4):
+    if made and who and (you or len(words) <= 6):
         return True
     return any(k in t for k in (
         "ডেভেলপার কে", "developer কে", "তোমার ডেভেলপার", "তোর ডেভেলপার",
