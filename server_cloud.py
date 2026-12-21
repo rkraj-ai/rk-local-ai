@@ -2,7 +2,8 @@
 
 Lightweight by design: NO torch/transformers/whisper locally (would OOM
 on 512MB). Brain + transcription via free APIs, keys from environment:
-  GROQ_API_KEY    -> Groq free plan: chat (openai/gpt-oss-20b) +
+  GROQ_API_KEY    -> Groq free plan: chat (llama-3.3-70b-versatile,
+                     fallback llama-3.1-8b-instant) +
                      whisper-large-v3-turbo transcription, no card.
   GEMINI_API_KEY  -> Google Gemini free tier fallback brain.
 No key set -> honest rule/template Bengali fallback (limited, labelled).
@@ -29,7 +30,11 @@ os.makedirs(MEDIA, exist_ok=True)
 
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_FALLBACK_MODEL = os.environ.get("GROQ_FALLBACK_MODEL",
+                                     "llama-3.1-8b-instant")
+EMPTY_REPLY = "আবার বলো তো রাজ ভাই।"
+UNCLEAR_REPLY = "কথাটি পরিষ্কার শোনা যায়নি, আরেকবার বলুন।"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 SYSTEM = (
     "তুমি রাজ খান, RK Local AI অ্যাপের সহকারী। এই অ্যাপ তৈরি করেছে "
@@ -44,7 +49,10 @@ SYSTEM = (
     "হায় বা হে মানে সে, হের মানে তার। লেখা হুবহু ধরে আজগুবি উত্তর "
     "দেবে না; আগের কথা আর প্রসঙ্গ বুঝে আসল মানে ধরে সেই কথারই জবাব "
     "দেবে। উচ্চারণ বা বানান শুধরাতে যাবে না। একদমই বোঝা না গেলে শুধু "
-    "তখনই ছোট করে বলবে আস্তে আবার বলতে।")
+    "তখনই ছোট করে বলবে আস্তে আবার বলতে। তোমার পরিচয় সবসময় RK Local AI, "
+    "নিজের পরিচয় বদলাবে না। প্রশ্নের সরাসরি জবাব দেবে, ঘুরিয়ে বলবে না। "
+    "কথা পরিষ্কার বোঝা না গেলে অনুমান করে জবাব দেবে না, ছোট করে আবার "
+    "বলতে বলবে। ব্যক্তিগত সম্পর্ক নিয়ে উপদেশ দেবে না।")
 
 app = FastAPI(title="RK Local AI Cloud")
 app.add_middleware(CORSMiddleware, allow_origins=["*"],
@@ -87,16 +95,17 @@ async def synth_voice(text, voice_id, out_base):
     return os.path.basename(out)
 
 
-async def ask_groq(prompt):
+async def ask_groq(prompt, model=None):
     async with httpx.AsyncClient(timeout=60) as c:
         r = await c.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_KEY}"},
-            json={"model": GROQ_MODEL, "max_tokens": 200,
+            json={"model": model or GROQ_MODEL, "max_tokens": 200,
                   "messages": [{"role": "system", "content": SYSTEM},
                                {"role": "user", "content": prompt[:4000]}]})
         r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"].strip()
+        return (r.json()["choices"][0]["message"].get("content")
+                or "").strip()
 
 
 async def ask_gemini(prompt):
@@ -129,20 +138,42 @@ def rule_fallback(prompt):
 
 
 async def ask_brain(prompt):
-    """Returns (reply, source). Groq -> Gemini -> rule fallback."""
+    """Returns (reply, source). Groq -> Groq fallback model -> Gemini ->
+    rule fallback. Never returns an empty reply."""
     errors = []
     if GROQ_KEY:
-        try:
-            return await ask_groq(prompt), f"groq:{GROQ_MODEL}"
-        except Exception as e:
-            errors.append(f"groq {type(e).__name__}")
+        # Primary model, retry once if it returns empty (gpt-oss did this).
+        for attempt in range(2):
+            try:
+                reply = await ask_groq(prompt, GROQ_MODEL)
+                if reply:
+                    return reply, f"groq:{GROQ_MODEL}"
+                errors.append(f"groq empty (try {attempt + 1})")
+            except Exception as e:
+                errors.append(f"groq {type(e).__name__}")
+                break
+        # Fallback model on error/empty.
+        if GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL:
+            try:
+                reply = await ask_groq(prompt, GROQ_FALLBACK_MODEL)
+                if reply:
+                    return reply, f"groq:{GROQ_FALLBACK_MODEL}"
+                errors.append("groq-fallback empty")
+            except Exception as e:
+                errors.append(f"groq-fallback {type(e).__name__}")
     if GEMINI_KEY:
         try:
-            return await ask_gemini(prompt), f"gemini:{GEMINI_MODEL}"
+            reply = await ask_gemini(prompt)
+            if reply:
+                return reply, f"gemini:{GEMINI_MODEL}"
+            errors.append("gemini empty")
         except Exception as e:
             errors.append(f"gemini {type(e).__name__}")
-    return rule_fallback(prompt), "rule-fallback" + (
-        f" ({'; '.join(errors)})" if errors else " (no API key set)")
+    if GROQ_KEY or GEMINI_KEY:
+        # A brain is configured but gave nothing: honest Bengali retry,
+        # never an empty bubble.
+        return EMPTY_REPLY, "empty-reply-fallback (" + "; ".join(errors) + ")"
+    return rule_fallback(prompt), "rule-fallback (no API key set)"
 
 
 async def transcribe_bn(path, filename):
@@ -154,10 +185,29 @@ async def transcribe_bn(path, filename):
             r = await c.post(
                 "https://api.groq.com/openai/v1/audio/transcriptions",
                 headers={"Authorization": f"Bearer {GROQ_KEY}"},
-                data={"model": "whisper-large-v3-turbo", "language": "bn"},
+                data={"model": "whisper-large-v3-turbo", "language": "bn",
+                      "temperature": "0",
+                      "prompt": "বাংলা ভাষায় কথা বলা হচ্ছে।"},
                 files={"file": (filename or "voice.m4a", f)})
         r.raise_for_status()
         return (r.json().get("text") or "").strip()
+
+
+def transcript_is_clear(text):
+    """False for too-short / incoherent Whisper output, so the app asks
+    Raj to say it again instead of answering nonsense."""
+    t = (text or "").strip()
+    if len(t) < 3:
+        return False
+    letters = [ch for ch in t if ch.isalpha()]
+    if len(letters) < 3 or len(letters) < len(t) * 0.4:
+        return False
+    words = t.split()
+    if len(words) >= 4 and len(set(words)) == 1:
+        return False  # same word repeated: hallucination loop
+    if len(set(t.replace(" ", ""))) <= 2 and len(t) > 6:
+        return False
+    return True
 
 
 def build_realistic_video_prompt(subject, action, environment):
@@ -205,6 +255,24 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
         except Exception as e:
             traceback.print_exc()
             errors["transcribe"] = f"{type(e).__name__}: {e}"
+    if voice_sent and transcript and not transcript_is_clear(transcript):
+        reply = UNCLEAR_REPLY
+        voice_id = _session_voice["current"]
+        audio_url = None
+        try:
+            fname = await synth_voice(reply, voice_id,
+                                      os.path.join(MEDIA, f"reply-{stamp}"))
+            audio_url = f"/media/{fname}"
+        except Exception as e:
+            traceback.print_exc()
+            errors["tts"] = f"{type(e).__name__}: {e}"
+        result = {"reply": reply, "audio_url": audio_url,
+                  "video_url": None, "voice": voice_id,
+                  "transcript": transcript,
+                  "source": "transcript-unclear"}
+        if errors:
+            result["errors"] = errors
+        return result
     if not (prompt or "").strip():
         if voice_sent:
             # No transcription key / not understood: still 200 + spoken reply
@@ -242,6 +310,8 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
             f.write(await image_path.read())
         errors["wav2lip"] = "free cloud: talking video not available, reply+voice only"
     reply, source = await ask_brain(prompt)
+    if not (reply or "").strip():
+        reply, source = EMPTY_REPLY, source + " +empty-guard"
     audio_url = None
     try:
         fname = await synth_voice(reply, voice_id,
