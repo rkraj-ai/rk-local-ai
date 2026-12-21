@@ -268,7 +268,7 @@ def is_creator_question(prompt):
     words = t.split()
     made = any(w.startswith(("বানাই", "বানিয়", "তৈরি", "তৈরী", "সৃষ্টি"))
                for w in words)
-    who = any(w in ("কে", "কেডা", "কেডায়", "কেডাই") for w in words)
+    who = any(w in ("কে", "কেডা", "কেডায়", "কেডাই") or w.startswith("কে") for w in words)
     you = any(w in ("তোমাকে", "তোরে", "আপনাকে", "ওরে", "তারে", "এরে",
                     "তোমায়", "তুই", "তুমি") for w in words)
     # who + made, aimed at the assistant (or a short bare question
