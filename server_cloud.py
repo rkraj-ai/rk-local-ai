@@ -5,7 +5,7 @@ on 512MB). Brain + transcription via free APIs, keys from environment:
   GROQ_API_KEY    -> Groq free plan: chat (openai/gpt-oss-20b,
                      fallback openai/gpt-oss-120b) +
                      whisper-large-v3 transcription (turbo fallback), no card.
-  GEMINI_API_KEY  -> Google Gemini (gemini-2.5-flash) preferred brain + vision when set; Groq fallback.
+  GEMINI_API_KEY  -> Google Gemini (gemini-3.5-flash-lite) preferred brain + vision when set; Groq fallback.
 No key set -> honest rule/template Bengali fallback (limited, labelled).
 TTS: edge-tts human Bengali voices (light, network only).
 Endpoints (Android app contract):
@@ -52,7 +52,7 @@ CREATOR_REPLY = "আমাকে বানাইছে ডেভেলপার 
 NAME_REPLY = "আমার নাম রাজ খান।"
 EMPTY_REPLY = "আবার বলো তো রাজ ভাই।"
 UNCLEAR_REPLY = "কথাটি পরিষ্কার শোনা যায়নি, আরেকবার বলুন।"
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 SYSTEM = (
     "তোমার নাম রাজ খান, তুমি RK Local AI অ্যাপের সহকারী। শুধুমাত্র যখন "
     "রাজ ভাই স্পষ্ট করে জিজ্ঞেস করবেন ওরে বানাইছে কে, কে তোমাকে তৈরি "
