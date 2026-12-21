@@ -13,6 +13,7 @@ Endpoints (Android app contract):
   POST /prompt/realistic, POST /connect/youtube, /publish/facebook, /publish/youtube
 Run: uvicorn server_cloud:app --host 0.0.0.0 --port $PORT
 """
+import base64
 import json
 import os
 import time
@@ -42,6 +43,10 @@ for _m in (GROQ_MODEL, GROQ_FALLBACK_MODEL,
     if _m and "llama" not in _m.lower() and _m not in GROQ_MODELS:
         GROQ_MODELS.append(_m)
 GROQ_MODEL = GROQ_MODELS[0]
+GROQ_VISION_MODEL = os.environ.get(
+    "GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+PROFILE_SET_REPLY = ("সেট করছি রাজ ভাই, ছবিটা প্রোফাইলে বসাইছি। "
+                     "এখন কাজের সময় অ্যানিমেশন হইবো।")
 EMPTY_REPLY = "আবার বলো তো রাজ ভাই।"
 UNCLEAR_REPLY = "কথাটি পরিষ্কার শোনা যায়নি, আরেকবার বলুন।"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -67,7 +72,12 @@ SYSTEM = (
     "বলতে বলবে। ব্যক্তিগত সম্পর্ক নিয়ে উপদেশ দেবে না। "
     "আগের সব কথা মনে রাখবে: রাজ ভাই আগে যা বলেছেন, যা শিখিয়েছেন, "
     "সেই নিয়ম আর প্রসঙ্গ ধরে জবাব দেবে, কিছু ভুলবে না। চ্যাট হিস্ট্রি "
-    "দেওয়া থাকলে সেটা পড়ে আগের কথার সাথে মিলিয়ে কথা বলবে।")
+    "দেওয়া থাকলে সেটা পড়ে আগের কথার সাথে মিলিয়ে কথা বলবে। "
+    "রাজ ভাই ছবি পাঠাইলে তুমি ছবিটা দেখতে পারো, ছবিতে যা আছে তা "
+    "নিয়েই জবাব দেবে। কখনো বলবে না ছবি দেখতে পারি না, ছবি সেট "
+    "করতে পারি না বা এই কাজ পারি না। ছবি দিয়া প্রোফাইলে সেট করতে "
+    "বললে অ্যাপ নিজে ছবিটা প্রোফাইলে সেট কইরা অ্যানিমেশন চালু করে; "
+    "তুমি শুধু বলবে সেট করছি রাজ ভাই।")
 
 app = FastAPI(title="RK Local AI Cloud")
 app.add_middleware(CORSMiddleware, allow_origins=["*"],
@@ -163,6 +173,39 @@ async def ask_groq(prompt, model=None, history=None):
                 or "").strip()
 
 
+def is_profile_set_command(prompt):
+    t = (prompt or "").replace(" ", "").lower()
+    return any(k.replace(" ", "") in t for k in (
+        "প্রোফাইলে সেট কর", "এখানে সেট কর", "প্রোফাইল পিকচারে সেট",
+        "প্রোফাইল পিকচার সেট", "প্রোফাইলে বসা", "প্রোফাইল ছবি সেট",
+        "প্রোফাইলে দে", "ছবিটা সেট কর", "এটা সেট কর",
+        "set as profile", "profile set"))
+
+
+async def ask_groq_vision(prompt, image_bytes, mime, history=None):
+    """Send the photo itself (base64) to Groq's vision model so the
+    assistant actually sees it and answers about it in Bengali."""
+    b64 = base64.b64encode(image_bytes).decode()
+    ask = (prompt or "").strip() or "এই ছবিটা দেখো, ছবিতে কি আছে বলো।"
+    messages = [{"role": "system", "content": SYSTEM}]
+    messages += history or []
+    messages.append({"role": "user", "content": [
+        {"type": "text", "text": ask[:4000]},
+        {"type": "image_url",
+         "image_url": {"url": f"data:{mime or 'image/jpeg'};base64,{b64}"}}]})
+    async with httpx.AsyncClient(timeout=90) as c:
+        r = await c.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_KEY}"},
+            json={"model": GROQ_VISION_MODEL, "max_tokens": 600,
+                  "messages": messages})
+        if r.status_code >= 400:
+            raise RuntimeError(
+                f"HTTP {r.status_code}: {r.text.replace(chr(10), ' ')[:300]}")
+        return (r.json()["choices"][0]["message"].get("content")
+                or "").strip()
+
+
 async def ask_gemini(prompt, history=None):
     contents = []
     for m in history or []:
@@ -211,16 +254,44 @@ def rule_fallback(prompt):
             "তাই বড় উত্তর দিতে পারতাছি না। চাবি বসাইলেই পুরা কথা বলমু।")
 
 
-async def ask_brain(prompt, history=None):
-    """Returns (reply, source). Groq -> Groq fallback model -> Gemini ->
-    rule fallback. Never returns an empty reply."""
+async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
+    """Returns (reply, source). Image -> Groq vision model sees the
+    photo. Text: Groq -> Groq fallback model -> Gemini -> rule
+    fallback. Never returns an empty reply, never says it cannot
+    see an image or cannot set a profile photo."""
+    # Photo + explicit profile command: the app itself sets the
+    # animated profile; the assistant confirms it is done.
+    if image_bytes and is_profile_set_command(prompt):
+        return PROFILE_SET_REPLY, "profile-set"
     # Explicit creator question: fixed answer, no model needed.
     if is_creator_question(prompt):
         return "আমাকে তৈরি করেছে ডেভেলপার রাজ খান।", "identity-explicit"
+    if image_bytes and GROQ_KEY:
+        try:
+            reply = await ask_groq_vision(prompt, image_bytes, mime, history)
+            if reply:
+                return reply, f"groq-vision:{GROQ_VISION_MODEL}"
+            vision_err = "empty"
+        except Exception as e:
+            vision_err = http_error_detail(e)
+        # Vision model unavailable (e.g. 404 no access): honest
+        # fallback through the text brain, but never claim the photo
+        # cannot be seen or the work cannot be done.
+        prompt = ((prompt or "এই ছবিটা দেখো।") +
+                  "\n(রাজ ভাই একটা ছবি পাঠাইছেন, ছবিটা অ্যাপে পৌঁছাইছে। "
+                  "ছবির বিস্তারিত এই মুহূর্তে পড়া যায় নাই, সেটা সৎভাবে "
+                  "ছোট কইরা বলবে। কখনো বলবে না ছবি দেখতে পারি না বা "
+                  "সেট করতে পারি না।)")
+        reply, source = await ask_brain(prompt, history)
+        return reply, source + f" +vision-fallback ({vision_err})"
 
     def identity_leak(reply):
         return ("তৈরি করেছে ডেভেলপার" in reply
-                or "বানাইছে ডেভেলপার" in reply)
+                or "বানাইছে ডেভেলপার" in reply
+                or "ছবি দেখতে পারি না" in reply
+                or "ছবি দেখতে পারছি না" in reply
+                or "সেট করতে পারি না" in reply
+                or "সেট করতে পারছি না" in reply)
 
     errors = []
     ask = prompt
@@ -333,7 +404,8 @@ def health():
             "groq_key": bool(GROQ_KEY), "gemini_key": bool(GEMINI_KEY),
             "tts": True, "voice": _session_voice["current"],
             "wav2lip": False, "rag": False, "browser": False,
-            "cloud": True, "host": "render-free-512mb", "memory": True}
+            "cloud": True, "host": "render-free-512mb", "memory": True,
+            "vision": bool(GROQ_KEY), "vision_model": GROQ_VISION_MODEL}
 
 
 @app.post("/generate")
@@ -342,6 +414,15 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
                    voice: str = Form(""), history: str = Form("")):
     stamp = str(int(time.time()))
     errors, transcript = {}, None
+    image_bytes, image_mime = None, None
+    if image_path is not None and getattr(image_path, "filename", ""):
+        image_bytes = await image_path.read()
+        image_mime = getattr(image_path, "content_type", None) or "image/jpeg"
+        ext = os.path.splitext(image_path.filename)[1] or ".jpg"
+        with open(os.path.join(MEDIA, f"upload-{stamp}{ext}"), "wb") as f:
+            f.write(image_bytes)
+        if not image_bytes:
+            image_bytes = None
     if audio_path is None or not getattr(audio_path, "filename", ""):
         audio_path = audio  # old app sent field name "audio"
     voice_sent = audio_path is not None and bool(getattr(audio_path, "filename", ""))
@@ -375,6 +456,8 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
         if errors:
             result["errors"] = errors
         return result
+    if image_bytes and not (prompt or "").strip():
+        prompt = "এই ছবিটা দেখো, ছবিতে কি আছে ছোট কইরা বলো।"
     if not (prompt or "").strip():
         if voice_sent:
             # No transcription key / not understood: still 200 + spoken reply
@@ -406,12 +489,8 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
     if chosen:
         _session_voice["current"] = chosen
     voice_id = _session_voice["current"]
-    if image_path is not None and getattr(image_path, "filename", ""):
-        ext = os.path.splitext(image_path.filename)[1] or ".jpg"
-        with open(os.path.join(MEDIA, f"upload-{stamp}{ext}"), "wb") as f:
-            f.write(await image_path.read())
-        errors["wav2lip"] = "free cloud: talking video not available, reply+voice only"
-    reply, source = await ask_brain(prompt, parse_history(history))
+    reply, source = await ask_brain(prompt, parse_history(history),
+                                    image_bytes, image_mime)
     if not (reply or "").strip():
         reply, source = EMPTY_REPLY, source + " +empty-guard"
     audio_url = None
