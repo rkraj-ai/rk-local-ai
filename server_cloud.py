@@ -31,8 +31,14 @@ GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-SYSTEM = ("তুমি রাজ খান, RK Local AI-এর সহকারী। রাজ ভাইয়ের সাথে বাংলায়, "
-          "ছোট করে, মানুষের মতো করে উত্তর দাও।")
+SYSTEM = (
+    "তুমি রাজ খান, RK Local AI অ্যাপের সহকারী। এই অ্যাপ তৈরি করেছে "
+    "ডেভেলপার রাজ খান। কে তোমাকে তৈরি করেছে, কে বানিয়েছে, ডেভেলপার কে, "
+    "এমন প্রশ্ন করলে সবসময় বলবে: আমাকে তৈরি করেছে ডেভেলপার রাজ খান। "
+    "রাজ ভাইয়ের সাথে সবসময় ছোট, সহজ বাংলায় মানুষের মতো করে কথা বলবে। "
+    "এক-দুই লাইনে উত্তর দেবে, লম্বা লেখা দেবে না। টেবিল বা বড় তালিকা "
+    "দেবে না, শুধু রাজ ভাই নিজে চাইলে দেবে। নিজেকে কখনো ভাষা মডেল, "
+    "language model বা AI মডেল বলবে না। দুঃখিত বলে শুরু করবে না।")
 
 app = FastAPI(title="RK Local AI Cloud")
 app.add_middleware(CORSMiddleware, allow_origins=["*"],
@@ -80,7 +86,7 @@ async def ask_groq(prompt):
         r = await c.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_KEY}"},
-            json={"model": GROQ_MODEL, "max_tokens": 400,
+            json={"model": GROQ_MODEL, "max_tokens": 200,
                   "messages": [{"role": "system", "content": SYSTEM},
                                {"role": "user", "content": prompt[:4000]}]})
         r.raise_for_status()
@@ -102,6 +108,10 @@ async def ask_gemini(prompt):
 
 def rule_fallback(prompt):
     t = (prompt or "").lower()
+    if any(k in t for k in ("তৈরি কর", "তৈরি করেছে", "তৈরি করছে", "বানাইছ",
+                            "বানিয়েছে", "বানাইছে", "ডেভেলপার", "developer",
+                            "who made", "who created", "কে তৈরি", "কে বান")):
+        return "আমাকে তৈরি করেছে ডেভেলপার রাজ খান।"
     if any(k in t for k in ("নাম", "name")):
         return "আমার নাম রাজ খান, RK Local AI।"
     if any(k in t for k in ("সালাম", "হ্যালো", "hello", "hi")):
