@@ -2,8 +2,8 @@
 
 Lightweight by design: NO torch/transformers/whisper locally (would OOM
 on 512MB). Brain + transcription via free APIs, keys from environment:
-  GROQ_API_KEY    -> Groq free plan: chat (llama-3.3-70b-versatile,
-                     fallback llama-3.1-8b-instant) +
+  GROQ_API_KEY    -> Groq free plan: chat (openai/gpt-oss-20b,
+                     fallback openai/gpt-oss-120b) +
                      whisper-large-v3 transcription (turbo fallback), no card.
   GEMINI_API_KEY  -> Google Gemini free tier fallback brain.
 No key set -> honest rule/template Bengali fallback (limited, labelled).
@@ -31,15 +31,17 @@ os.makedirs(MEDIA, exist_ok=True)
 
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
 GROQ_FALLBACK_MODEL = os.environ.get("GROQ_FALLBACK_MODEL",
-                                     "llama-3.1-8b-instant")
-# Try in order until one succeeds (live both first models errored once).
+                                     "openai/gpt-oss-120b")
+# Llama models return 404 (no access on this account), so never try them,
+# even if an old env var still names one. gpt-oss-20b first, 120b fallback.
 GROQ_MODELS = []
-for _m in (GROQ_MODEL, GROQ_FALLBACK_MODEL, "llama-3.3-70b-versatile",
-           "llama-3.1-8b-instant", "openai/gpt-oss-20b"):
-    if _m and _m not in GROQ_MODELS:
+for _m in (GROQ_MODEL, GROQ_FALLBACK_MODEL,
+           "openai/gpt-oss-20b", "openai/gpt-oss-120b"):
+    if _m and "llama" not in _m.lower() and _m not in GROQ_MODELS:
         GROQ_MODELS.append(_m)
+GROQ_MODEL = GROQ_MODELS[0]
 EMPTY_REPLY = "আবার বলো তো রাজ ভাই।"
 UNCLEAR_REPLY = "কথাটি পরিষ্কার শোনা যায়নি, আরেকবার বলুন।"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -137,12 +139,20 @@ async def ask_groq(prompt, model=None, history=None):
     messages = [{"role": "system", "content": SYSTEM}]
     messages += history or []
     messages.append({"role": "user", "content": prompt[:4000]})
+    chosen = model or GROQ_MODEL
+    # gpt-oss is a reasoning model: its hidden reasoning counts against
+    # max_tokens, so 200 was eaten before any visible reply (empty
+    # content). Give it room (1200) and keep reasoning short ("low" is
+    # supported by gpt-oss on Groq); the system prompt keeps replies
+    # 1-2 lines anyway.
+    payload = {"model": chosen, "max_tokens": 1200, "messages": messages}
+    if "gpt-oss" in chosen:
+        payload["reasoning_effort"] = "low"
     async with httpx.AsyncClient(timeout=60) as c:
         r = await c.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {GROQ_KEY}"},
-            json={"model": model or GROQ_MODEL, "max_tokens": 200,
-                  "messages": messages})
+            json=payload)
         if r.status_code >= 400:
             raise RuntimeError(
                 f"HTTP {r.status_code}: {r.text.replace(chr(10), ' ')[:300]}")
