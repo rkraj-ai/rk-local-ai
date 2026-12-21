@@ -9,11 +9,16 @@ on 512MB). Brain + transcription via free APIs, keys from environment:
 No key set -> honest rule/template Bengali fallback (limited, labelled).
 TTS: edge-tts human Bengali voices (light, network only).
 Endpoints (Android app contract):
-  GET /health, GET /voices, POST /generate (prompt/image_path/audio_path/voice),
+  GET /health, GET /voices, GET /screen (+/screen.json) computer-screen
+  dashboard of searching steps, POST /generate (prompt/image_path/
+  audio_path/voice; reply carries screen_url), land/gov asks fetch
+  eporcha.gov.bd + land.gov.bd public pages via httpx,
   POST /prompt/realistic, POST /connect/youtube, /publish/facebook, /publish/youtube
 Run: uvicorn server_cloud:app --host 0.0.0.0 --port $PORT
 """
 import base64
+import difflib
+import html as html_lib
 import json
 import os
 import re
@@ -23,7 +28,7 @@ import traceback
 import httpx
 from fastapi import FastAPI, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -116,7 +121,13 @@ SYSTEM = (
     "নিয়েই জবাব দেবে। কখনো বলবে না ছবি দেখতে পারি না, ছবি সেট "
     "করতে পারি না বা এই কাজ পারি না। ছবি দিয়া প্রোফাইলে সেট করতে "
     "বললে অ্যাপ নিজে ছবিটা প্রোফাইলে সেট কইরা অ্যানিমেশন চালু করে; "
-    "তুমি শুধু বলবে সেট করছি রাজ ভাই।")
+    "তুমি শুধু বলবে সেট করছি রাজ ভাই। "
+    "একই উত্তর হুবহু দুইবার দেবে না। রাজ ভাই একই প্রশ্ন আবার করলে "
+    "আগেরবার কইছি বইলা আগের কথাটা মনে করাইয়া, তারপর নতুন একটা ধাপ "
+    "বা নতুন তথ্য যোগ করবে। সরকারি জমির সাইটের কথা উঠলে সার্ভার নিজে "
+    "eporcha.gov.bd আর land.gov.bd এর খোলা পেজে ঢোকার চেষ্টা কইরা "
+    "যা পাইছে বা যেখানে আটকাইছে তা জানায়; খোলা পেজ খুললেই খতিয়ানের "
+    "রেকর্ড পাওয়া যায় না, ফর্মে তথ্য বসানো লাগে, এইটা সৎভাবে বলবে।")
 
 app = FastAPI(title="RK Local AI Cloud")
 app.add_middleware(CORSMiddleware, allow_origins=["*"],
@@ -131,6 +142,32 @@ VOICES = [
 ]
 DEFAULT_VOICE = "bn-BD-NabanitaNeural"
 _session_voice = {"current": DEFAULT_VOICE}
+
+
+# --- Computer screen dashboard state (what the server is doing now) ---
+_screen = {"task": "", "status": "idle", "steps": [], "started": None}
+
+
+def screen_reset(task):
+    _screen["task"] = (task or "")[:200]
+    _screen["status"] = "working"
+    _screen["steps"] = []
+    _screen["started"] = time.time()
+    screen_step("কাজ শুরু: " + _screen["task"], "working")
+
+
+def screen_step(text, status="done"):
+    _screen["steps"].append(
+        {"time": time.strftime("%H:%M:%S"), "text": str(text)[:300],
+         "status": status})
+    _screen["steps"] = _screen["steps"][-30:]
+    if status in ("done", "blocked", "error"):
+        _screen["status"] = status if status != "done" else _screen["status"]
+
+
+def screen_finish(text="কাজ শেষ"):
+    screen_step(text, "done")
+    _screen["status"] = "done"
 
 
 def detect_voice_command(prompt):
@@ -354,6 +391,136 @@ def is_land_search_ask(prompt, history=None):
     return any(k in recent for k in land_words)
 
 
+
+GOV_PAGES = [
+    ("ই-পর্চা (eporcha.gov.bd)", "https://eporcha.gov.bd/"),
+    ("ভূমি মন্ত্রণালয় (land.gov.bd)", "https://land.gov.bd/"),
+]
+
+
+async def fetch_public_page(client, label, url):
+    """Try one public gov page. Returns dict with what was found or
+    exactly where it blocked (status / captcha / login / error)."""
+    screen_step(f"{label} পেজে ঢোকার চেষ্টা করতাছি: {url}", "working")
+    try:
+        r = await client.get(url, follow_redirects=True)
+        body = r.text or ""
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", body,
+                            re.I | re.S)
+        title = re.sub(r"\s+", " ",
+                       html_lib.unescape(title_m.group(1))).strip()[:120] \
+            if title_m else ""
+        low = body.lower()
+        blocked = ""
+        if r.status_code in (401, 403, 429):
+            blocked = f"সাইট ঢুকতে দেয় নাই (HTTP {r.status_code})"
+        elif "captcha" in low or "ক্যাপচা" in body:
+            blocked = "ক্যাপচা চাইছে, মানুষের হাতে পূরণ করা লাগবো"
+        elif r.status_code >= 400:
+            blocked = f"পেজ খোলে নাই (HTTP {r.status_code})"
+        result = {"label": label, "url": str(r.url),
+                  "status": r.status_code, "title": title,
+                  "blocked": blocked, "bytes": len(body)}
+        if blocked:
+            screen_step(f"{label}: {blocked}", "blocked")
+        else:
+            screen_step(
+                f"{label}: পেজ খুলছে (HTTP {r.status_code})"
+                + (f", শিরোনাম: {title}" if title else ""), "done")
+        return result
+    except Exception as e:
+        result = {"label": label, "url": url, "status": None,
+                  "title": "", "blocked": f"ঢুকতে পারি নাই: {type(e).__name__}",
+                  "bytes": 0}
+        screen_step(f"{label}: {result['blocked']}", "blocked")
+        return result
+
+
+async def fetch_gov_pages():
+    """Fetch the public eporcha / land.gov.bd pages (no login, no
+    captcha solving, no form submit) and report found/blocked."""
+    headers = {"User-Agent": "Mozilla/5.0 (RK Local AI; +https://rk-local-ai.onrender.com)"}
+    async with httpx.AsyncClient(timeout=20, headers=headers) as c:
+        results = []
+        for label, url in GOV_PAGES:
+            results.append(await fetch_public_page(c, label, url))
+    return results
+
+
+def is_gov_land_ask(prompt, history=None):
+    """Land search ask OR asking about gov land sites / papers."""
+    if is_land_search_ask(prompt, history):
+        return True
+    t = (prompt or "").lower()
+    gov = any(k in t for k in (
+        "eporcha", "ই-পর্চা", "ইপর্চা", "land.gov", "সরকারি সাইট",
+        "সরকারি ওয়েবসাইট", "ভূমি অফিসের সাইট", "খতিয়ানের সাইট"))
+    action = any(k in t for k in (
+        "ঢুক", "খুঁজ", "খুজ", "কাগজ", "খতিয়ান", "পর্চা", "দাগ",
+        "মৌজা", "জমি", "সাইট", "পাইছস", "পাইসস"))
+    return gov and action
+
+
+_LAND_NEXT_STEPS = [
+    "পরের ধাপ: মৌজার জেএল নম্বরটা দাও, ওইটা দিয়া খোঁজার জায়গাটা ঠিক করা যাইবো।",
+    "পরের ধাপ: খতিয়ান নম্বরটা জানা থাকলে দাও, দাগের সাথে মিলাইয়া দেখা যাইবো।",
+    "পরের ধাপ: কাগজের ছবি পাঠাও, আমি পইড়া দাগ-খতিয়ান বাইর কইরা দিমু।",
+    "পরের ধাপ: উপজেলা ভূমি অফিসে জেএল আর দাগ নম্বর দিয়া সার্টিফাইড কপির আবেদন করা যাইবো।",
+]
+
+
+def compose_land_reply(results, history=None):
+    """History-aware, never the same answer twice: on a repeat ask,
+    say আগেরবার কইছি and add a NEW next step each time."""
+    past = [m["content"] for m in (history or [])
+            if m.get("role") == "assistant"]
+    repeats = sum(1 for c in past if any(k in c for k in (
+        "খতিয়ান সার্ভারে", "eporcha", "ই-পর্চা", "পাই নাই রাজ ভাই",
+        "land.gov")))
+    found, blocked = [], []
+    for r in results:
+        if r["blocked"]:
+            blocked.append(f"{r['label']} — {r['blocked']}")
+        else:
+            found.append(f"{r['label']} পেজ খুলছে"
+                         + (f" ({r['title']})" if r["title"] else ""))
+    parts = []
+    if repeats:
+        parts.append("আগেরবার কইছি রাজ ভাই, আবার খুঁইজা দেখলাম।")
+    if found:
+        parts.append("সরকারি সাইটে ঢুকছি: " + "; ".join(found) + "।")
+    if blocked:
+        parts.append("আটকাইছি এইখানে: " + "; ".join(blocked) + "।")
+    if not found and not blocked:
+        parts.append("সরকারি সাইটে ঢোকার চেষ্টা করছি, কিছুই খোলে নাই।")
+    parts.append(
+        "কিন্তু খোলা পেজ খুললেই তোমার মৌজা-দাগের খতিয়ান আসে না; "
+        "খোঁজার ফর্মে জেলা, উপজেলা, মৌজা, জেএল, খতিয়ান আর দাগ নম্বর "
+        "বসাইতে হয়, অনেক সময় ক্যাপচা আর ফি লাগে, ওইটা আমি নিজে "
+        "পূরণ করতে পারি না। তাই কাগজটা এখনো পাই নাই।")
+    parts.append(_LAND_NEXT_STEPS[repeats % len(_LAND_NEXT_STEPS)])
+    return " ".join(parts)
+
+
+def vary_if_repeat(reply, history, source):
+    """Never send the identical answer twice in a row (identity and
+    profile exact lines exempt)."""
+    if source.startswith(("identity-", "profile-set", "land-web-fetch")):
+        return reply
+    past = [m["content"] for m in (history or [])
+            if m.get("role") == "assistant"]
+    if not past or not reply:
+        return reply
+    norm = lambda x: re.sub(r"\s+", " ", (x or "")).strip()
+    last = norm(past[-1])
+    if norm(reply) == last or difflib.SequenceMatcher(
+            None, norm(reply), last).ratio() > 0.92:
+        return ("আগেরবার কইছি রাজ ভাই, একই কথা আবার কইতাছি না। "
+                + reply + " নতুন কইরা কও কোন অংশটা বদলাইতে চাও, "
+                "ওইটা ধইরা আগাই।")
+    return reply
+
+
 def rule_fallback(prompt):
     t = (prompt or "").lower()
     if is_creator_question(prompt):
@@ -385,8 +552,9 @@ async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
         return CREATOR_REPLY, "identity-explicit"
     if is_name_question(prompt):
         return NAME_REPLY, "identity-name"
-    if not image_bytes and is_land_search_ask(prompt, history):
-        return LAND_NO_ACCESS_REPLY, "land-no-access"
+    if not image_bytes and is_gov_land_ask(prompt, history):
+        results = await fetch_gov_pages()
+        return compose_land_reply(results, history), "land-web-fetch"
     if image_bytes and is_profile_set_command(prompt):
         return PROFILE_SET_REPLY, "profile-set"
     if image_bytes and (GEMINI_KEY or GROQ_KEY):
@@ -536,6 +704,43 @@ def dashboard():
     return {"status": "ok", "service": "RK Local AI Cloud"}
 
 
+
+@app.get("/screen", response_class=HTMLResponse)
+def screen():
+    """Computer-screen dashboard: what the server is doing, step by
+    step (searching gov sites, brain, voice). Auto-refreshes."""
+    rows = "".join(
+        f"<li><span class='t'>{html_lib.escape(st['time'])}</span> "
+        f"<span class='{html_lib.escape(st['status'])}'>"
+        f"{html_lib.escape(st['text'])}</span></li>"
+        for st in _screen["steps"]) or "<li>এখনো কোনো কাজ শুরু হয় নাই</li>"
+    page = f"""<!DOCTYPE html><html lang="bn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="3">
+<title>RK Local AI Screen</title>
+<style>body{{background:#0b0b0f;color:#eee;font-family:sans-serif;
+margin:0;padding:16px}}h1{{font-size:20px}}.card{{background:#17171f;
+border-radius:14px;padding:14px;margin-bottom:12px}}
+.t{{color:#9a9ab0;font-size:13px;margin-right:8px}}
+.working{{color:#ffd166}}.blocked,.error{{color:#ff7b7b}}
+.done{{color:#b7f0c0}}li{{margin:8px 0;line-height:1.5}}
+a{{color:#7cc4ff}}</style></head><body>
+<h1>RK Local AI — কম্পিউটার স্ক্রিন</h1>
+<div class="card">অবস্থা: {html_lib.escape(_screen["status"])}<br>
+কাজ: {html_lib.escape(_screen["task"] or "-")}</div>
+<div class="card"><ul>{rows}</ul></div>
+<div class="card">সরকারি সাইট:
+<a href="https://eporcha.gov.bd/">eporcha.gov.bd</a> ·
+<a href="https://land.gov.bd/">land.gov.bd</a></div>
+</body></html>"""
+    return HTMLResponse(page)
+
+
+@app.get("/screen.json")
+def screen_json():
+    return {"task": _screen["task"], "status": _screen["status"],
+            "steps": _screen["steps"]}
+
 @app.get("/health")
 def health():
     brain = ("gemini" if GEMINI_KEY else
@@ -545,7 +750,8 @@ def health():
             "tts": True, "voice": _session_voice["current"],
             "wav2lip": False, "rag": False, "browser": False,
             "cloud": True, "host": "render-free-512mb", "memory": True,
-            "vision": bool(GEMINI_KEY or GROQ_KEY), "vision_model": (GEMINI_MODEL if GEMINI_KEY else GROQ_VISION_MODEL)}
+            "vision": bool(GEMINI_KEY or GROQ_KEY), "web_fetch": True,
+            "screen": "/screen", "vision_model": (GEMINI_MODEL if GEMINI_KEY else GROQ_VISION_MODEL)}
 
 
 @app.post("/generate")
@@ -554,6 +760,7 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
                    voice: str = Form(""), history: str = Form("")):
     stamp = str(int(time.time()))
     errors, transcript = {}, None
+    screen_reset((prompt or "ভয়েস/ছবি পাঠাইছেন")[:120])
     image_bytes, image_mime = None, None
     if image_path is not None and getattr(image_path, "filename", ""):
         image_bytes = await image_path.read()
@@ -572,6 +779,7 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
         with open(saved, "wb") as f:
             f.write(await audio_path.read())
         try:
+            screen_step("ভয়েস শুনতাছি, লেখা বানাইতাছি", "working")
             transcript = await transcribe_bn(saved, audio_path.filename)
             if transcript:
                 prompt = transcript
@@ -592,7 +800,7 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
         result = {"reply": reply, "audio_url": audio_url,
                   "video_url": None, "voice": voice_id,
                   "transcript": transcript,
-                  "source": "transcript-unclear"}
+                  "source": "transcript-unclear", "screen_url": "/screen"}
         if errors:
             result["errors"] = errors
         return result
@@ -614,7 +822,7 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
             result = {"reply": reply, "audio_url": audio_url,
                       "video_url": None, "voice": voice_id,
                       "transcript": transcript,
-                      "source": "voice-not-understood (no transcription key)"}
+                      "source": "voice-not-understood (no transcription key)", "screen_url": "/screen"}
             if errors:
                 result["errors"] = errors
             return result
@@ -629,8 +837,11 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
     if chosen:
         _session_voice["current"] = chosen
     voice_id = _session_voice["current"]
-    reply, source = await ask_brain(prompt, parse_history(history),
-                                    image_bytes, image_mime)
+    hist = parse_history(history)
+    screen_step("ব্রেইন দিয়া ভাবতাছি: " + (prompt or "")[:120], "working")
+    reply, source = await ask_brain(prompt, hist, image_bytes, image_mime)
+    reply = vary_if_repeat(reply, hist, source)
+    screen_step("জবাব তৈরি: " + (reply or "")[:120], "done")
     if not (reply or "").strip():
         reply, source = EMPTY_REPLY, source + " +empty-guard"
     audio_url = None
@@ -641,8 +852,10 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
     except Exception as e:
         traceback.print_exc()
         errors["tts"] = f"{type(e).__name__}: {e}"
+    screen_finish("ভয়েস জবাব পাঠাইছি")
     result = {"reply": reply, "audio_url": audio_url, "video_url": None,
-              "voice": voice_id, "transcript": transcript, "source": source}
+              "voice": voice_id, "transcript": transcript, "source": source,
+              "screen_url": "/screen"}
     if errors:
         result["errors"] = errors
     return result
