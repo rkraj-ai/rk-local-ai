@@ -95,6 +95,17 @@ SYSTEM = (
     "মৌজায় ২৮০ দাগ নম্বরের জমির কথা কইতাছেন; আস্তে আবার বলতে না "
     "বলে বলবে: বুঝছি রাজ ভাই, তুমি দাউদপুর ইউনিয়নের মৌজায় ২৮০ দাগ "
     "নম্বরের কথা কইতাছো, তারপর সেই জমি নিয়া জবাব দেবে। "
+    "কাজের ফলাফল জানতে চাইলে শুধু বুঝছি তুমি জানতে চাইতাছো বইলা "
+    "থামবে না, প্রশ্নটা ঘুরিয়ে আবার বলবে না। রাজ ভাই পাইছস, খুঁজছস, "
+    "খুঁজতাছস, তথ্য দেখ, তথ্য দাও বা কাগজ দেখতে চাইলে সরাসরি ফলাফল "
+    "বলবে: খুঁজতাছি, পাইছি, অথবা পাই নাই, তারপর আসল তথ্য বা না "
+    "পাওয়ার কারণ আর পরের ধাপ বলবে। জমি, মৌজা, দাগ, খতিয়ান বা "
+    "কাগজের তথ্য চাইলে মনে রাখবে তুমি সরাসরি খতিয়ান সার্ভারে ঢুকতে "
+    "পারো না, তাই মিথ্যা পাইছি বলবে না, বানানো তথ্য দেবে না; বলবে পাই "
+    "নাই রাজ ভাই, আমি সরাসরি খতিয়ান সার্ভারে ঢুকতে পারি না, তারপর "
+    "বলবে কোন তথ্য লাগবো: জেলা, উপজেলা, মৌজা, জেএল নম্বর, খতিয়ান "
+    "নম্বর আর দাগ নম্বর, অথবা কাগজের ছবি পাঠাইলে আমি পইড়া বুঝাইয়া "
+    "দিমু। "
     "তোমার পরিচয় সবসময় RK Local AI, নিজের পরিচয় বদলাবে না। "
     "প্রশ্নের সরাসরি জবাব দেবে, ঘুরিয়ে বলবে না। ব্যক্তিগত সম্পর্ক "
     "নিয়ে উপদেশ দেবে না। "
@@ -313,12 +324,44 @@ def is_name_question(prompt):
         "নাম কি তোর", "what is your name", "your name"))
 
 
+LAND_NO_ACCESS_REPLY = (
+    "পাই নাই রাজ ভাই। আমি সরাসরি খতিয়ান সার্ভারে ঢুকতে পারি না, তাই "
+    "মৌজা-দাগের কাগজ নিজে খুঁইজা আনতে পারি না। জেলা, উপজেলা, মৌজা, "
+    "জেএল নম্বর, খতিয়ান নম্বর আর দাগ নম্বরটা দাও, অথবা কাগজের ছবি "
+    "পাঠাও, আমি পইড়া সব বুঝাইয়া দিমু।")
+
+
+def is_land_search_ask(prompt, history=None):
+    """Raj asking for a search RESULT on land papers: পাইছস / খুঁজছস /
+    তথ্য দেখ. Land context may be in this prompt or recent history
+    (he asks পাইছস? alone after naming the mouja/dag)."""
+    t = (prompt or "").lower()
+    ask = any(k in t for k in (
+        "পাইছস", "পাইসস", "পাইছো", "পাইছিস", "পাইলা", "পাইছেন",
+        "পাইছি কি", "খুঁজছস", "খুজছস", "খুঁজতাছস", "খুজতাছস",
+        "খুঁজতাছো", "খুজতাছো", "তথ্য দেখ", "তথ্য দাও", "তথ্য দেও",
+        "কাগজ দেখ", "কাগজটা দেখ", "খতিয়ান দেখ", "খতিয়ানটা দেখ",
+        "তথ্যটা দেখ", "কাগজ পাই"))
+    if not ask:
+        return False
+    land_words = ("মৌজা", "মহুজা", "মৌজাই", "দাগ", "দেক নম্বর",
+                  "খতিয়ান", "খৈসার", "খোইশের", "খোইসের", "জমি",
+                  "জেএল", "কাগজ", "পর্চা", "দলিল", "নামজারি")
+    if any(k in t for k in land_words):
+        return True
+    recent = " ".join(str(m.get("content") or "")
+                      for m in (history or [])[-6:]).lower()
+    return any(k in recent for k in land_words)
+
+
 def rule_fallback(prompt):
     t = (prompt or "").lower()
     if is_creator_question(prompt):
         return CREATOR_REPLY
     if is_name_question(prompt):
         return NAME_REPLY
+    if is_land_search_ask(prompt):
+        return LAND_NO_ACCESS_REPLY
     if any(k in t for k in ("কথা বুঝ", "বুঝস", "বুঝিস", "বোঝো")):
         return "হ্যাঁ রাজ ভাই, বুঝি।"
     if any(k in t for k in ("সালাম", "হ্যালো", "hello", "hi")):
@@ -342,6 +385,8 @@ async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
         return CREATOR_REPLY, "identity-explicit"
     if is_name_question(prompt):
         return NAME_REPLY, "identity-name"
+    if not image_bytes and is_land_search_ask(prompt, history):
+        return LAND_NO_ACCESS_REPLY, "land-no-access"
     if image_bytes and is_profile_set_command(prompt):
         return PROFILE_SET_REPLY, "profile-set"
     if image_bytes and (GEMINI_KEY or GROQ_KEY):
