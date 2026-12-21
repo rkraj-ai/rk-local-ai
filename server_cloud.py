@@ -170,10 +170,14 @@ def health():
 
 @app.post("/generate")
 async def generate(prompt: str = Form(""), image_path: UploadFile = None,
-                   audio_path: UploadFile = None, voice: str = Form("")):
+                   audio_path: UploadFile = None, audio: UploadFile = None,
+                   voice: str = Form("")):
     stamp = str(int(time.time()))
     errors, transcript = {}, None
-    if audio_path is not None and getattr(audio_path, "filename", ""):
+    if audio_path is None or not getattr(audio_path, "filename", ""):
+        audio_path = audio  # old app sent field name "audio"
+    voice_sent = audio_path is not None and bool(getattr(audio_path, "filename", ""))
+    if voice_sent:
         ext = os.path.splitext(audio_path.filename)[1] or ".m4a"
         saved = os.path.join(MEDIA, f"voice-{stamp}{ext}")
         with open(saved, "wb") as f:
@@ -186,6 +190,25 @@ async def generate(prompt: str = Form(""), image_path: UploadFile = None,
             traceback.print_exc()
             errors["transcribe"] = f"{type(e).__name__}: {e}"
     if not (prompt or "").strip():
+        if voice_sent:
+            # No transcription key / not understood: still 200 + spoken reply
+            reply = "ভয়েস শুনছি কিন্তু বুঝতে পারি নাই, লিখে দাও।"
+            voice_id = _session_voice["current"]
+            audio_url = None
+            try:
+                fname = await synth_voice(reply, voice_id,
+                                          os.path.join(MEDIA, f"reply-{stamp}"))
+                audio_url = f"/media/{fname}"
+            except Exception as e:
+                traceback.print_exc()
+                errors["tts"] = f"{type(e).__name__}: {e}"
+            result = {"reply": reply, "audio_url": audio_url,
+                      "video_url": None, "voice": voice_id,
+                      "transcript": transcript,
+                      "source": "voice-not-understood (no transcription key)"}
+            if errors:
+                result["errors"] = errors
+            return result
         return JSONResponse(status_code=400, content={
             "reply": None, "audio_url": None, "video_url": None,
             "transcript": transcript,
