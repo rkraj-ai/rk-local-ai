@@ -4,7 +4,7 @@ Lightweight by design: NO torch/transformers/whisper locally (would OOM
 on 512MB). Brain + transcription via free APIs, keys from environment:
   GROQ_API_KEY    -> Groq free plan: chat (llama-3.3-70b-versatile,
                      fallback llama-3.1-8b-instant) +
-                     whisper-large-v3-turbo transcription, no card.
+                     whisper-large-v3 transcription (turbo fallback), no card.
   GEMINI_API_KEY  -> Google Gemini free tier fallback brain.
 No key set -> honest rule/template Bengali fallback (limited, labelled).
 TTS: edge-tts human Bengali voices (light, network only).
@@ -190,19 +190,35 @@ async def transcribe_bn(path, filename):
     if not GROQ_KEY:
         raise RuntimeError("GROQ_API_KEY not set; voice note cannot be "
                            "transcribed on free 512MB host")
+    # Full whisper-large-v3 first (better on Raj's Narayanganj dialect
+    # than turbo); turbo only as fallback if the big model errors.
+    prompt_hint = ("বাংলা ভাষায় রাজ ভাই আঞ্চলিক ভাষায় কথা বলছেন। "
+                   "শব্দ: রাজ ভাই, তারে, হেরে, হের, কইরা, হইবো, বুঝছস, "
+                   "কইতাছি, যাইবো, আসবো, দিছি, লইয়া।")
+    errors = []
     async with httpx.AsyncClient(timeout=120) as c:
-        with open(path, "rb") as f:
-            r = await c.post(
-                "https://api.groq.com/openai/v1/audio/transcriptions",
-                headers={"Authorization": f"Bearer {GROQ_KEY}"},
-                data={"model": "whisper-large-v3-turbo", "language": "bn",
-                      "temperature": "0",
-                      "prompt": "বাংলা ভাষায় কথা বলা হচ্ছে।"},
-                files={"file": (filename or "voice.m4a", f)})
-        if r.status_code >= 400:
-            raise RuntimeError(
-                f"HTTP {r.status_code}: {r.text.replace(chr(10), ' ')[:300]}")
-        return (r.json().get("text") or "").strip()
+        for model in ("whisper-large-v3", "whisper-large-v3-turbo"):
+            try:
+                with open(path, "rb") as f:
+                    r = await c.post(
+                        "https://api.groq.com/openai/v1/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                        data={"model": model, "language": "bn",
+                              "temperature": "0",
+                              "prompt": prompt_hint},
+                        files={"file": (filename or "voice.m4a", f)})
+                if r.status_code >= 400:
+                    errors.append(
+                        f"{model} HTTP {r.status_code}: "
+                        f"{r.text.replace(chr(10), ' ')[:300]}")
+                    continue
+                text = (r.json().get("text") or "").strip()
+                if text:
+                    return text
+                errors.append(f"{model} empty transcript")
+            except Exception as e:
+                errors.append(f"{model} {type(e).__name__}: {e}")
+    raise RuntimeError("; ".join(errors))
 
 
 def transcript_is_clear(text):
