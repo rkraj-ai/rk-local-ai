@@ -16,6 +16,7 @@ Run: uvicorn server_cloud:app --host 0.0.0.0 --port $PORT
 import base64
 import json
 import os
+import re
 import time
 import traceback
 
@@ -47,13 +48,17 @@ GROQ_VISION_MODEL = os.environ.get(
     "GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
 PROFILE_SET_REPLY = ("সেট করছি রাজ ভাই, ছবিটা প্রোফাইলে বসাইছি। "
                      "এখন কাজের সময় অ্যানিমেশন হইবো।")
+CREATOR_REPLY = "আমাকে বানাইছে ডেভেলপার আরকে রাজ।"
+NAME_REPLY = "আমার নাম রাজ খান।"
 EMPTY_REPLY = "আবার বলো তো রাজ ভাই।"
 UNCLEAR_REPLY = "কথাটি পরিষ্কার শোনা যায়নি, আরেকবার বলুন।"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 SYSTEM = (
-    "তুমি রাজ খান, RK Local AI অ্যাপের সহকারী। শুধুমাত্র যখন রাজ ভাই "
-    "স্পষ্ট করে জিজ্ঞেস করবেন কে তোমাকে তৈরি করেছে, কে বানিয়েছে বা "
-    "ডেভেলপার কে, শুধু তখনই বলবে: আমাকে তৈরি করেছে ডেভেলপার রাজ খান। "
+    "তোমার নাম রাজ খান, তুমি RK Local AI অ্যাপের সহকারী। শুধুমাত্র যখন "
+    "রাজ ভাই স্পষ্ট করে জিজ্ঞেস করবেন ওরে বানাইছে কে, কে তোমাকে তৈরি "
+    "করেছে, কে বানিয়েছে বা ডেভেলপার কে, শুধু তখনই ঠিক এই লাইনটাই "
+    "বলবে: আমাকে বানাইছে ডেভেলপার আরকে রাজ। নাম জিজ্ঞেস করলে বলবে: "
+    "আমার নাম রাজ খান। "
     "অন্য কোনো প্রশ্নে এই লাইন কখনো বলবে না, পরিচয় বা ডেভেলপারের কথা "
     "টেনে আনবে না; যে প্রশ্ন করা হয়েছে ঠিক সেই প্রশ্নেরই জবাব দেবে। "
     "যেমন রাজ ভাই বললে তুই আমার কথা বুঝস, জবাব হবে: হ্যাঁ রাজ ভাই, বুঝি। "
@@ -228,24 +233,44 @@ async def ask_gemini(prompt, history=None):
 
 
 def is_creator_question(prompt):
-    """True only for an explicit who-made-you / who-is-the-developer ask."""
-    t = (prompt or "").lower()
+    """True only for an explicit who-made-you / who-is-the-developer
+    ask, in standard Bengali, Raj's dialect, or garbled voice
+    transcript (ওরে বানাইছে কে, কেডা বানাইসে, তোরে কে বানাইলো...)."""
+    t = re.sub(r"[?।!,.]", " ", (prompt or "").lower())
+    t = re.sub(r"\s+", " ", t).strip()
+    words = t.split()
+    made = any(w.startswith(("বানাই", "বানিয়", "তৈরি", "তৈরী", "সৃষ্টি"))
+               for w in words)
+    who = any(w in ("কে", "কেডা", "কেডায়", "কেডাই") for w in words)
+    you = any(w in ("তোমাকে", "তোরে", "আপনাকে", "ওরে", "তারে", "এরে",
+                    "তোমায়", "তুই", "তুমি") for w in words)
+    # who + made, aimed at the assistant (or a short bare question
+    # like বানাইছে কে) — not e.g. একটা ভিডিও বানাইছে কে দেখলাম.
+    if made and who and (you or len(words) <= 4):
+        return True
     return any(k in t for k in (
-        "কে তোমাকে তৈরি", "কে তোরে তৈরি", "কে তৈরি কর", "তৈরি করেছে কে",
-        "তৈরি করছে কে", "কে বানাইছ", "কে বানিয়েছে", "কে বানাইছে",
-        "বানাইছে কে", "ডেভেলপার কে", "developer কে", "who made you",
-        "who created you", "who is your developer", "তোমাকে কে বান",
-        "তোরে কে বান", "তোমাকে কে তৈরি", "তোরে কে তৈরি"))
+        "ডেভেলপার কে", "developer কে", "তোমার ডেভেলপার", "তোর ডেভেলপার",
+        "তোমার স্রষ্টা", "তোর স্রষ্টা", "who made you", "who created you",
+        "who developed you", "who is your developer",
+        "who is your creator"))
+
+
+def is_name_question(prompt):
+    """True only when asking the assistant's own name (not Raj's)."""
+    t = re.sub(r"[?।!,.]", " ", (prompt or "").lower())
+    return any(k in t for k in (
+        "তোমার নাম", "তোর নাম", "আপনার নাম", "নাম কি তোমার",
+        "নাম কি তোর", "what is your name", "your name"))
 
 
 def rule_fallback(prompt):
     t = (prompt or "").lower()
     if is_creator_question(prompt):
-        return "আমাকে তৈরি করেছে ডেভেলপার রাজ খান।"
+        return CREATOR_REPLY
+    if is_name_question(prompt):
+        return NAME_REPLY
     if any(k in t for k in ("কথা বুঝ", "বুঝস", "বুঝিস", "বোঝো")):
         return "হ্যাঁ রাজ ভাই, বুঝি।"
-    if any(k in t for k in ("নাম", "name")):
-        return "আমার নাম রাজ খান, RK Local AI।"
     if any(k in t for k in ("সালাম", "হ্যালো", "hello", "hi")):
         return "ওয়ালাইকুম আসসালাম রাজ ভাই, কেমন আছো?"
     if any(k in t for k in ("কেমন আছ", "কেমন আছো")):
@@ -261,11 +286,14 @@ async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
     see an image or cannot set a profile photo."""
     # Photo + explicit profile command: the app itself sets the
     # animated profile; the assistant confirms it is done.
+    # Hardcoded identity, before any brain/model call: who made you
+    # and what is your name always get the exact saved answer.
+    if is_creator_question(prompt):
+        return CREATOR_REPLY, "identity-explicit"
+    if is_name_question(prompt):
+        return NAME_REPLY, "identity-name"
     if image_bytes and is_profile_set_command(prompt):
         return PROFILE_SET_REPLY, "profile-set"
-    # Explicit creator question: fixed answer, no model needed.
-    if is_creator_question(prompt):
-        return "আমাকে তৈরি করেছে ডেভেলপার রাজ খান।", "identity-explicit"
     if image_bytes and GROQ_KEY:
         try:
             reply = await ask_groq_vision(prompt, image_bytes, mime, history)
@@ -286,7 +314,8 @@ async def ask_brain(prompt, history=None, image_bytes=None, mime=None):
         return reply, source + f" +vision-fallback ({vision_err})"
 
     def identity_leak(reply):
-        return ("তৈরি করেছে ডেভেলপার" in reply
+        return (CREATOR_REPLY in reply
+                or "তৈরি করেছে ডেভেলপার" in reply
                 or "বানাইছে ডেভেলপার" in reply
                 or "ছবি দেখতে পারি না" in reply
                 or "ছবি দেখতে পারছি না" in reply
