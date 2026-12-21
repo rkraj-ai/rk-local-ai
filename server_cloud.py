@@ -33,6 +33,12 @@ GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
 GROQ_FALLBACK_MODEL = os.environ.get("GROQ_FALLBACK_MODEL",
                                      "llama-3.1-8b-instant")
+# Try in order until one succeeds (live both first models errored once).
+GROQ_MODELS = []
+for _m in (GROQ_MODEL, GROQ_FALLBACK_MODEL, "llama-3.3-70b-versatile",
+           "llama-3.1-8b-instant", "openai/gpt-oss-20b"):
+    if _m and _m not in GROQ_MODELS:
+        GROQ_MODELS.append(_m)
 EMPTY_REPLY = "আবার বলো তো রাজ ভাই।"
 UNCLEAR_REPLY = "কথাটি পরিষ্কার শোনা যায়নি, আরেকবার বলুন।"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -95,6 +101,15 @@ async def synth_voice(text, voice_id, out_base):
     return os.path.basename(out)
 
 
+def http_error_detail(e):
+    """Status code + body snippet for diagnosis (never the API key)."""
+    r = getattr(e, "response", None)
+    if r is not None:
+        body = (getattr(r, "text", "") or "").replace("\n", " ")[:300]
+        return f"HTTP {r.status_code}: {body}"
+    return f"{type(e).__name__}: {e}"[:300]
+
+
 async def ask_groq(prompt, model=None):
     async with httpx.AsyncClient(timeout=60) as c:
         r = await c.post(
@@ -103,7 +118,9 @@ async def ask_groq(prompt, model=None):
             json={"model": model or GROQ_MODEL, "max_tokens": 200,
                   "messages": [{"role": "system", "content": SYSTEM},
                                {"role": "user", "content": prompt[:4000]}]})
-        r.raise_for_status()
+        if r.status_code >= 400:
+            raise RuntimeError(
+                f"HTTP {r.status_code}: {r.text.replace(chr(10), ' ')[:300]}")
         return (r.json()["choices"][0]["message"].get("content")
                 or "").strip()
 
@@ -116,7 +133,9 @@ async def ask_gemini(prompt):
             headers={"x-goog-api-key": GEMINI_KEY},
             json={"system_instruction": {"parts": [{"text": SYSTEM}]},
                   "contents": [{"parts": [{"text": prompt[:4000]}]}]})
-        r.raise_for_status()
+        if r.status_code >= 400:
+            raise RuntimeError(
+                f"HTTP {r.status_code}: {r.text.replace(chr(10), ' ')[:300]}")
         parts = r.json()["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts).strip()
 
@@ -142,25 +161,16 @@ async def ask_brain(prompt):
     rule fallback. Never returns an empty reply."""
     errors = []
     if GROQ_KEY:
-        # Primary model, retry once if it returns empty (gpt-oss did this).
-        for attempt in range(2):
-            try:
-                reply = await ask_groq(prompt, GROQ_MODEL)
-                if reply:
-                    return reply, f"groq:{GROQ_MODEL}"
-                errors.append(f"groq empty (try {attempt + 1})")
-            except Exception as e:
-                errors.append(f"groq {type(e).__name__}")
-                break
-        # Fallback model on error/empty.
-        if GROQ_FALLBACK_MODEL and GROQ_FALLBACK_MODEL != GROQ_MODEL:
-            try:
-                reply = await ask_groq(prompt, GROQ_FALLBACK_MODEL)
-                if reply:
-                    return reply, f"groq:{GROQ_FALLBACK_MODEL}"
-                errors.append("groq-fallback empty")
-            except Exception as e:
-                errors.append(f"groq-fallback {type(e).__name__}")
+        for model in GROQ_MODELS:
+            for attempt in range(2 if model == GROQ_MODELS[0] else 1):
+                try:
+                    reply = await ask_groq(prompt, model)
+                    if reply:
+                        return reply, f"groq:{model}"
+                    errors.append(f"groq:{model} empty")
+                except Exception as e:
+                    errors.append(f"groq:{model} {http_error_detail(e)}")
+                    break
     if GEMINI_KEY:
         try:
             reply = await ask_gemini(prompt)
@@ -168,7 +178,7 @@ async def ask_brain(prompt):
                 return reply, f"gemini:{GEMINI_MODEL}"
             errors.append("gemini empty")
         except Exception as e:
-            errors.append(f"gemini {type(e).__name__}")
+            errors.append(f"gemini {http_error_detail(e)}")
     if GROQ_KEY or GEMINI_KEY:
         # A brain is configured but gave nothing: honest Bengali retry,
         # never an empty bubble.
@@ -189,7 +199,9 @@ async def transcribe_bn(path, filename):
                       "temperature": "0",
                       "prompt": "বাংলা ভাষায় কথা বলা হচ্ছে।"},
                 files={"file": (filename or "voice.m4a", f)})
-        r.raise_for_status()
+        if r.status_code >= 400:
+            raise RuntimeError(
+                f"HTTP {r.status_code}: {r.text.replace(chr(10), ' ')[:300]}")
         return (r.json().get("text") or "").strip()
 
 
