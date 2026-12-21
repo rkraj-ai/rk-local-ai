@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RK Local AI ড্যাশবোর্ড</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: sans-serif; margin: 0; padding: 16px; background: #111; color: #f5f5f5; }
+  h1 { font-size: 24px; text-align: center; margin: 8px 0 16px; }
+  label { display: block; font-size: 18px; margin: 16px 0 6px; }
+  textarea, input[type=text] { width: 100%; font-size: 18px; padding: 14px; border-radius: 12px; border: 1px solid #555; background: #222; color: #fff; }
+  input[type=file] { width: 100%; font-size: 17px; padding: 12px 0; }
+  button { width: 100%; min-height: 60px; font-size: 20px; font-weight: bold; margin: 14px 0 0;
+           border: 0; border-radius: 14px; background: #0a7d2c; color: #fff; cursor: pointer; }
+  button.blue { background: #1565c0; }
+  button.dark { background: #333; }
+  button:disabled { opacity: .5; }
+  .box { background: #1c1c1c; border: 1px solid #444; border-radius: 14px; padding: 14px; margin-top: 16px; }
+  #reply { font-size: 19px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+  #status, #connectStatus { font-size: 16px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+  audio, video { width: 100%; margin-top: 12px; border-radius: 12px; }
+  .note { font-size: 15px; color: #bbb; line-height: 1.6; }
+</style>
+</head>
+<body>
+<h1>RK Local AI</h1>
+
+<div class="box">
+  <div id="status">সার্ভার চেক করা হচ্ছে…</div>
+  <button class="dark" id="healthBtn" type="button">সার্ভার স্ট্যাটাস দেখো</button>
+</div>
+
+<label for="prompt">কী বলতে চাও? (প্রম্পট)</label>
+<textarea id="prompt" rows="4" placeholder="বাংলায় লেখো…"></textarea>
+
+<label for="image">ছবি দাও (মুখ নাড়ানো ভিডিওর জন্য, ঐচ্ছিক)</label>
+<input type="file" id="image" accept="image/*">
+
+<button id="generateBtn" type="button">তৈরি করো</button>
+<p class="note">সময় লাগতে পারে প্রায় আড়াই মিনিট। অপেক্ষা করো, পেজ বন্ধ করো না।</p>
+
+<div class="box">
+  <label>উত্তর</label>
+  <div id="reply">এখনো কিছু তৈরি হয়নি।</div>
+  <audio id="audio" controls style="display:none"></audio>
+  <video id="video" controls playsinline style="display:none"></video>
+</div>
+
+<div class="box">
+  <label for="subject">বিষয় / চরিত্র</label>
+  <input type="text" id="subject" placeholder="যেমন: সবুজ পোলো পরা একজন যুবক">
+  <label for="action">কী করছে (অ্যাকশন)</label>
+  <input type="text" id="action" placeholder="যেমন: হেঁটে ক্যামেরার দিকে কথা বলছে">
+  <label for="environment">পরিবেশ</label>
+  <input type="text" id="environment" placeholder="যেমন: গ্রামের রাস্তা, দুই পাশে সবুজ মাঠ">
+  <button class="blue" id="promptBtn" type="button">Realistic Prompt বানাও</button>
+  <p class="note">এই বাটন শুধু প্রম্পটের লেখা বানিয়ে উপরের বাক্সে বসায়।</p>
+</div>
+
+<div class="box">
+  <button class="dark" id="ytBtn" type="button">YouTube কানেক্ট স্ট্যাটাস</button>
+  <button class="dark" id="fbBtn" type="button">Facebook কানেক্ট স্ট্যাটাস</button>
+  <div id="connectStatus" style="margin-top:12px"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+async function checkHealth() {
+  try {
+    const r = await fetch('/health');
+    const d = await r.json();
+    $('status').textContent =
+      'সার্ভার: ' + (d.status === 'ok' ? 'চালু আছে' : d.status) + '\n' +
+      'ব্রেইন (llama3): ' + (d.local_ai ? 'হ্যাঁ' : 'না') + '\n' +
+      'বাংলা ভয়েস: ' + (d.tts ? 'হ্যাঁ' : 'না') + '\n' +
+      'মুখ নাড়ানো: ' + (d.wav2lip ? 'হ্যাঁ' : 'না') + '\n' +
+      'মেমোরি: ' + (d.rag ? 'হ্যাঁ' : 'না') + '\n' +
+      'ব্রাউজার: ' + (d.browser ? 'হ্যাঁ' : 'না');
+  } catch (e) {
+    $('status').textContent = 'সার্ভারে যোগাযোগ হয়নি: ' + e.message;
+  }
+}
+$('healthBtn').onclick = checkHealth;
+checkHealth();
+
+$('promptBtn').onclick = async () => {
+  const body = { subject: $('subject').value.trim(),
+                 action: $('action').value.trim(),
+                 environment: $('environment').value.trim() };
+  if (!body.subject || !body.action || !body.environment) {
+    alert('বিষয়, অ্যাকশন আর পরিবেশ — তিনটাই লেখো।'); return;
+  }
+  try {
+    const r = await fetch('/prompt/realistic', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body) });
+    const d = await r.json();
+    if (d.prompt) { $('prompt').value = d.prompt; window.scrollTo(0, 0); }
+    else alert('প্রম্পট বানানো যায়নি: ' + (d.detail || 'অজানা সমস্যা'));
+  } catch (e) { alert('সার্ভারে যোগাযোগ হয়নি: ' + e.message); }
+};
+
+$('generateBtn').onclick = async () => {
+  const prompt = $('prompt').value.trim();
+  if (!prompt) { alert('আগে প্রম্পট লেখো।'); return; }
+  const btn = $('generateBtn');
+  btn.disabled = true; btn.textContent = 'তৈরি হচ্ছে… অপেক্ষা করো';
+  $('reply').textContent = 'কাজ চলছে…';
+  $('audio').style.display = 'none'; $('video').style.display = 'none';
+  try {
+    const fd = new FormData();
+    fd.append('prompt', prompt);
+    const file = $('image').files[0];
+    if (file) fd.append('image_path', file);
+    const r = await fetch('/generate', { method: 'POST', body: fd });
+    const d = await r.json();
+    $('reply').textContent = d.reply || 'উত্তর আসেনি।';
+    if (d.audio_url) { $('audio').src = d.audio_url; $('audio').style.display = 'block'; }
+    if (d.video_url) { $('video').src = d.video_url; $('video').style.display = 'block'; }
+    if (d.errors) $('reply').textContent += '\n\nসমস্যা: ' + JSON.stringify(d.errors);
+  } catch (e) {
+    $('reply').textContent = 'সমস্যা হয়েছে: ' + e.message;
+  } finally {
+    btn.disabled = false; btn.textContent = 'তৈরি করো';
+  }
+};
+
+async function connectStatus(url, label) {
+  $('connectStatus').textContent = label + ' চেক করা হচ্ছে…';
+  try {
+    const r = await fetch(url, { method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: '{}' });
+    const d = await r.json();
+    $('connectStatus').textContent = label + ': ' + (d.status || '') +
+      (d.detail ? '\n' + d.detail : '');
+  } catch (e) {
+    $('connectStatus').textContent = label + ' চেক হয়নি: ' + e.message;
+  }
+}
+$('ytBtn').onclick = () => connectStatus('/connect/youtube', 'YouTube');
+$('fbBtn').onclick = () => connectStatus('/publish/facebook', 'Facebook');
+</script>
+</body>
+</html>

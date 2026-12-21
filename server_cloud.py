@@ -1,0 +1,259 @@
+"""RK Local AI - free cloud server (Render free web service, 512MB RAM).
+
+Lightweight by design: NO torch/transformers/whisper locally (would OOM
+on 512MB). Brain + transcription via free APIs, keys from environment:
+  GROQ_API_KEY    -> Groq free plan: chat (openai/gpt-oss-20b) +
+                     whisper-large-v3-turbo transcription, no card.
+  GEMINI_API_KEY  -> Google Gemini free tier fallback brain.
+No key set -> honest rule/template Bengali fallback (limited, labelled).
+TTS: edge-tts human Bengali voices (light, network only).
+Endpoints (Android app contract):
+  GET /health, GET /voices, POST /generate (prompt/image_path/audio_path/voice),
+  POST /prompt/realistic, POST /connect/youtube, /publish/facebook, /publish/youtube
+Run: uvicorn server_cloud:app --host 0.0.0.0 --port $PORT
+"""
+import os
+import time
+import traceback
+
+import httpx
+from fastapi import FastAPI, Form, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+MEDIA = os.path.join(BASE, "media")
+os.makedirs(MEDIA, exist_ok=True)
+
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+SYSTEM = ("তুমি রাজ খান, RK Local AI-এর সহকারী। রাজ ভাইয়ের সাথে বাংলায়, "
+          "ছোট করে, মানুষের মতো করে উত্তর দাও।")
+
+app = FastAPI(title="RK Local AI Cloud")
+app.add_middleware(CORSMiddleware, allow_origins=["*"],
+                   allow_methods=["*"], allow_headers=["*"])
+app.mount("/media", StaticFiles(directory=MEDIA), name="media")
+
+VOICES = [
+    {"id": "bn-BD-NabanitaNeural", "name": "নবনীতা (মেয়ে, বাংলাদেশ)", "gender": "female", "engine": "edge-tts"},
+    {"id": "bn-BD-PradeepNeural", "name": "প্রদীপ (ছেলে, বাংলাদেশ)", "gender": "male", "engine": "edge-tts"},
+    {"id": "bn-IN-TanishaaNeural", "name": "তানিশা (মেয়ে, ভারত)", "gender": "female", "engine": "edge-tts"},
+    {"id": "bn-IN-BashkarNeural", "name": "ভাস্কর (ছেলে, ভারত)", "gender": "male", "engine": "edge-tts"},
+]
+DEFAULT_VOICE = "bn-BD-NabanitaNeural"
+_session_voice = {"current": DEFAULT_VOICE}
+
+
+def detect_voice_command(prompt):
+    t = prompt or ""
+    if any(k in t for k in ("মেয়ে ভয়েস", "মেয়ে ভয়েস", "মহিলা ভয়েস", "নবনীতা")):
+        return "bn-BD-NabanitaNeural"
+    if any(k in t for k in ("ছেলে ভয়েস", "ছেলে ভয়েস", "পুরুষ ভয়েস", "প্রদীপ")):
+        return "bn-BD-PradeepNeural"
+    if "তানিশা" in t:
+        return "bn-IN-TanishaaNeural"
+    if "ভাস্কর" in t:
+        return "bn-IN-BashkarNeural"
+    if any(k in t for k in ("ভয়েস বদলাও", "ভয়েস বদলাও", "ভয়েস বদলে", "অন্য ভয়েস")):
+        ids = [v["id"] for v in VOICES]
+        cur = _session_voice["current"]
+        return ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else ids[0]
+    return None
+
+
+async def synth_voice(text, voice_id, out_base):
+    import edge_tts
+    out = out_base + ".mp3"
+    await edge_tts.Communicate(text[:500], voice_id).save(out)
+    if os.path.getsize(out) <= 1000:
+        raise RuntimeError("edge-tts produced empty audio")
+    return os.path.basename(out)
+
+
+async def ask_groq(prompt):
+    async with httpx.AsyncClient(timeout=60) as c:
+        r = await c.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_KEY}"},
+            json={"model": GROQ_MODEL, "max_tokens": 400,
+                  "messages": [{"role": "system", "content": SYSTEM},
+                               {"role": "user", "content": prompt[:4000]}]})
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"].strip()
+
+
+async def ask_gemini(prompt):
+    async with httpx.AsyncClient(timeout=60) as c:
+        r = await c.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{GEMINI_MODEL}:generateContent",
+            headers={"x-goog-api-key": GEMINI_KEY},
+            json={"system_instruction": {"parts": [{"text": SYSTEM}]},
+                  "contents": [{"parts": [{"text": prompt[:4000]}]}]})
+        r.raise_for_status()
+        parts = r.json()["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts).strip()
+
+
+def rule_fallback(prompt):
+    t = (prompt or "").lower()
+    if any(k in t for k in ("নাম", "name")):
+        return "আমার নাম রাজ খান, RK Local AI।"
+    if any(k in t for k in ("সালাম", "হ্যালো", "hello", "hi")):
+        return "ওয়ালাইকুম আসসালাম রাজ ভাই, কেমন আছো?"
+    if any(k in t for k in ("কেমন আছ", "কেমন আছো")):
+        return "আলহামদুলিল্লাহ ভালো আছি রাজ ভাই। তুমি কেমন আছো?"
+    return ("রাজ ভাই, সার্ভারে এখনো ফ্রি ব্রেইনের চাবি বসানো হয় নাই, "
+            "তাই বড় উত্তর দিতে পারতাছি না। চাবি বসাইলেই পুরা কথা বলমু।")
+
+
+async def ask_brain(prompt):
+    """Returns (reply, source). Groq -> Gemini -> rule fallback."""
+    errors = []
+    if GROQ_KEY:
+        try:
+            return await ask_groq(prompt), f"groq:{GROQ_MODEL}"
+        except Exception as e:
+            errors.append(f"groq {type(e).__name__}")
+    if GEMINI_KEY:
+        try:
+            return await ask_gemini(prompt), f"gemini:{GEMINI_MODEL}"
+        except Exception as e:
+            errors.append(f"gemini {type(e).__name__}")
+    return rule_fallback(prompt), "rule-fallback" + (
+        f" ({'; '.join(errors)})" if errors else " (no API key set)")
+
+
+async def transcribe_bn(path, filename):
+    if not GROQ_KEY:
+        raise RuntimeError("GROQ_API_KEY not set; voice note cannot be "
+                           "transcribed on free 512MB host")
+    async with httpx.AsyncClient(timeout=120) as c:
+        with open(path, "rb") as f:
+            r = await c.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                data={"model": "whisper-large-v3-turbo", "language": "bn"},
+                files={"file": (filename or "voice.m4a", f)})
+        r.raise_for_status()
+        return (r.json().get("text") or "").strip()
+
+
+def build_realistic_video_prompt(subject, action, environment):
+    return f"Ultra-realistic video, cinematic lighting, {subject}, {action} — {environment}, 8k resolution, high detail, natural hand and face motion, smooth camera movement."
+
+
+@app.get("/")
+@app.get("/dashboard")
+def dashboard():
+    p = os.path.join(BASE, "dashboard.html")
+    if os.path.exists(p):
+        return FileResponse(p, media_type="text/html")
+    return {"status": "ok", "service": "RK Local AI Cloud"}
+
+
+@app.get("/health")
+def health():
+    brain = ("groq" if GROQ_KEY else
+             "gemini" if GEMINI_KEY else "rule-fallback (no key)")
+    return {"status": "ok", "local_ai": True, "model": brain,
+            "groq_key": bool(GROQ_KEY), "gemini_key": bool(GEMINI_KEY),
+            "tts": True, "voice": _session_voice["current"],
+            "wav2lip": False, "rag": False, "browser": False,
+            "cloud": True, "host": "render-free-512mb"}
+
+
+@app.post("/generate")
+async def generate(prompt: str = Form(""), image_path: UploadFile = None,
+                   audio_path: UploadFile = None, voice: str = Form("")):
+    stamp = str(int(time.time()))
+    errors, transcript = {}, None
+    if audio_path is not None and getattr(audio_path, "filename", ""):
+        ext = os.path.splitext(audio_path.filename)[1] or ".m4a"
+        saved = os.path.join(MEDIA, f"voice-{stamp}{ext}")
+        with open(saved, "wb") as f:
+            f.write(await audio_path.read())
+        try:
+            transcript = await transcribe_bn(saved, audio_path.filename)
+            if transcript:
+                prompt = transcript
+        except Exception as e:
+            traceback.print_exc()
+            errors["transcribe"] = f"{type(e).__name__}: {e}"
+    if not (prompt or "").strip():
+        return JSONResponse(status_code=400, content={
+            "reply": None, "audio_url": None, "video_url": None,
+            "transcript": transcript,
+            "errors": {**errors, "prompt": "no text or voice understood"}})
+    chosen = voice if voice in [v["id"] for v in VOICES] else None
+    cmd = detect_voice_command(prompt)
+    if cmd:
+        chosen = cmd
+    if chosen:
+        _session_voice["current"] = chosen
+    voice_id = _session_voice["current"]
+    if image_path is not None and getattr(image_path, "filename", ""):
+        ext = os.path.splitext(image_path.filename)[1] or ".jpg"
+        with open(os.path.join(MEDIA, f"upload-{stamp}{ext}"), "wb") as f:
+            f.write(await image_path.read())
+        errors["wav2lip"] = "free cloud: talking video not available, reply+voice only"
+    reply, source = await ask_brain(prompt)
+    audio_url = None
+    try:
+        fname = await synth_voice(reply, voice_id,
+                                  os.path.join(MEDIA, f"reply-{stamp}"))
+        audio_url = f"/media/{fname}"
+    except Exception as e:
+        traceback.print_exc()
+        errors["tts"] = f"{type(e).__name__}: {e}"
+    result = {"reply": reply, "audio_url": audio_url, "video_url": None,
+              "voice": voice_id, "transcript": transcript, "source": source}
+    if errors:
+        result["errors"] = errors
+    return result
+
+
+@app.get("/voices")
+def voices():
+    return {"voices": VOICES, "current": _session_voice["current"],
+            "default": DEFAULT_VOICE}
+
+
+class RealisticPrompt(BaseModel):
+    subject: str
+    action: str
+    environment: str
+
+
+@app.post("/prompt/realistic")
+def prompt_realistic(body: RealisticPrompt):
+    s, a, e = body.subject.strip(), body.action.strip(), body.environment.strip()
+    if not s or not a or not e:
+        return {"status": "error",
+                "detail": "subject, action and environment are all required"}
+    return {"prompt": build_realistic_video_prompt(s, a, e)}
+
+
+_LOGIN = {"status": "login_needed",
+          "detail": "cloud server has no browser session; YouTube/Facebook "
+                    "connect must be done by Raj himself"}
+
+
+@app.post("/connect/youtube")
+def connect_yt():
+    return dict(_LOGIN)
+
+
+@app.post("/publish/facebook")
+def pub_fb():
+    return dict(_LOGIN)
+
+
+@app.post("/publish/youtube")
+def pub_yt():
+    return dict(_LOGIN)
